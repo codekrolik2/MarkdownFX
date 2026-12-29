@@ -10,7 +10,9 @@ package com.flower.markdownfx;
 import static com.flower.markdownfx.PageText.js;
 
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
@@ -58,9 +60,34 @@ public class MarkdownView extends Region {
   private final ObjectProperty<Theme> theme = new SimpleObjectProperty<>(this, "theme", Theme.LIGHT);
   private final ObjectProperty<Consumer<URI>> onLinkClicked = new SimpleObjectProperty<>(this, "onLinkClicked");
   private final BooleanProperty mermaidEnabled = new SimpleBooleanProperty(this, "mermaidEnabled", true);
+  private final ObjectProperty<ResourceObserver> resourceObserver =
+      new SimpleObjectProperty<>(this, "resourceObserver");
+  private final ObjectProperty<ResourcePolicy> resourcePolicy = new SimpleObjectProperty<>(this, "resourcePolicy");
+  /** The policy, for whatever thread renders. */
+  private volatile @Nullable ResourcePolicy policy;
+  /** The policy's answers, by kind and address: the reason, or "" if allowed. */
+  private final java.util.concurrent.ConcurrentHashMap<String, String> decisions =
+      new java.util.concurrent.ConcurrentHashMap<>();
+  /** What rendering found that was told already, so typing doesn't tell it again. */
+  private final java.util.LinkedHashSet<String> told = new java.util.LinkedHashSet<>();
+  /** Acquisitions that have ended: nothing more of them is told. */
+  private final java.util.LinkedHashSet<Long> ended = new java.util.LinkedHashSet<>();
+  /** Each localhost image of the document, by its address, as written: for its download's events. */
+  private volatile Map<String, String> writtenAs = Map.of();
+  /** How each image download in flight was written when it started, by id: its events keep that, whatever changes. */
+  private final java.util.concurrent.ConcurrentHashMap<Long, java.util.Optional<String>> acquisitions =
+      new java.util.concurrent.ConcurrentHashMap<>();
+  /** Reads in flight, for {@link #dispose()} to cancel. On the JavaFX thread. */
+  private final Map<Long, CompletableFuture<LocalSource.Loaded>> reads = new java.util.LinkedHashMap<>();
+  private long readsStarted;
 
   /** The page is ours and its scripts are in. */
   private boolean ready;
+  /** {@link #dispose()} was called: nothing is shown, loaded or reloaded any more. */
+  private boolean disposed;
+  /** Inside {@link #batch}: changes are put in the page once, when it ends. */
+  private int batching;
+  private boolean changedWhileBatching;
   /** loadContent was called and hasn't finished. */
   private boolean loading;
   /** Where the page is once loadContent has finished: anywhere else, and it's loaded again. */
@@ -72,6 +99,12 @@ public class MarkdownView extends Region {
   private @Nullable CompletableFuture<Void> latestLoad;
   /** For MarkdownViewIT: loads whose result has come back, wanted or not. */
   private int loadsHandled;
+  /** This view's localhost images: read by Java, never by WebView. */
+  private final LocalhostImages localhostImages = new LocalhostImages(this::imagesChanged);
+  /** The localhost images of the current document that weren't known when it was put in the page. */
+  private List<URI> pendingImages = List.of();
+  private final java.util.concurrent.atomic.AtomicBoolean imagesChangeQueued =
+      new java.util.concurrent.atomic.AtomicBoolean();
 
   public MarkdownView() {
     getStyleClass().add("markdown-view");
@@ -89,6 +122,41 @@ public class MarkdownView extends Region {
     baseUri.addListener((o, was, is) -> update());
     mermaidEnabled.addListener((o, was, is) -> update());
     theme.addListener((o, was, is) -> retheme());
+    resourcePolicy.addListener((o, was, is) -> {
+      // Every earlier answer goes, and the document is put in again by the new one
+      policy = is;
+      decisions.clear();
+      told.clear();
+      update();
+    });
+    localhostImages.setEvents(new LocalhostImages.Events() {
+      @Override
+      public void started(URI uri, long id) {
+        // As written now, kept for the whole download
+        String written = writtenAs.get(uri.toASCIIString());
+        acquisitions.put(id, java.util.Optional.ofNullable(written));
+        tell(id, ResourceEvent.Kind.IMAGE, ResourceEvent.Source.LOCALHOST, written, uri,
+            ResourceEvent.Phase.STARTED, null, 0);
+      }
+
+      @Override
+      public void progress(URI uri, long id, long bytes) {
+        tell(id, ResourceEvent.Kind.IMAGE, ResourceEvent.Source.LOCALHOST, writtenAtStart(id), uri,
+            ResourceEvent.Phase.PROGRESS, null, bytes);
+      }
+
+      @Override
+      public void ended(URI uri, long id, ResourceEvent.Phase phase, @Nullable String reason, long bytes) {
+        String written = writtenAtStart(id);
+        acquisitions.remove(id);
+        tell(id, ResourceEvent.Kind.IMAGE, ResourceEvent.Source.LOCALHOST, written, uri, phase, reason, bytes);
+      }
+
+      private @Nullable String writtenAtStart(long id) {
+        java.util.Optional<String> written = acquisitions.get(id);
+        return written == null ? null : written.orElse(null);
+      }
+    });
     loadPage();
   }
 
@@ -98,6 +166,9 @@ public class MarkdownView extends Region {
   }
 
   private void loadPage() {
+    if (disposed) {
+      return;
+    }
     ready = false;
     loading = true;
     ownLocation = null;
@@ -105,7 +176,7 @@ public class MarkdownView extends Region {
   }
 
   private void loaded(Worker.State state) {
-    if (state == Worker.State.SUCCEEDED && loading) {
+    if (state == Worker.State.SUCCEEDED && loading && !disposed) {
       loading = false;
       WebEngine engine = webView.getEngine();
       ownLocation = engine.getLocation();
@@ -120,18 +191,26 @@ public class MarkdownView extends Region {
 
   /** If the page ever goes anywhere other than our own content, it's loaded again. */
   private void guard(@Nullable String location) {
-    if (!loading && ownLocation != null && !Objects.equals(location, ownLocation)) {
+    if (!disposed && !loading && ownLocation != null && !Objects.equals(location, ownLocation)) {
       Platform.runLater(this::loadPage);
     }
   }
 
   private void update() {
+    if (batching > 0) {
+      changedWhileBatching = true;
+      return;
+    }
     if (!ready) {
       return;
     }
     boolean diagrams = isMermaidEnabled();
     MarkdownRenderer.Rendered rendered =
-        (diagrams ? WITH_MERMAID : PLAIN).render(getMarkdown(), getBaseUri(), false);
+        (diagrams ? WITH_MERMAID : PLAIN).render(getMarkdown(), getBaseUri(), false, localhostImages, this::refuse);
+    tellSeen(rendered.seen());
+    pendingImages = rendered.pending();
+    // All of them, shown or to come: those shown aren't dropped to make room while the document has them
+    localhostImages.want(rendered.localhost());
     WebEngine engine = webView.getEngine();
     if (rendered.hasMermaid() && !mermaidLoaded) {
       // Our settings at once: Mermaid draws nothing by itself, and our diagrams aren't class="mermaid" anyway
@@ -154,7 +233,174 @@ public class MarkdownView extends Region {
             + js(mermaidTheme()) + ")");
   }
 
+  /** On a download thread: a localhost image arrived, or was refused. Handled once per pulse, on the JavaFX thread. */
+  private void imagesChanged() {
+    if (imagesChangeQueued.compareAndSet(false, true)) {
+      Platform.runLater(
+          () -> {
+            imagesChangeQueued.set(false);
+            placeImages();
+          });
+    }
+  }
+
+  /**
+   * Puts in the localhost images of the current document that have arrived, without replacing the body. One that was
+   * refused needs its placeholder, so the document is put in again. Those of an earlier document are no concern.
+   */
+  private void placeImages() {
+    if (!ready || pendingImages.isEmpty()) {
+      return;
+    }
+    StringBuilder images = new StringBuilder("{");
+    List<URI> still = new ArrayList<>();
+    for (URI uri : pendingImages) {
+      MarkdownRenderer.Found found = localhostImages.find(uri);
+      if (found == null) {
+        still.add(uri);
+        continue;
+      }
+      String data = found.data();
+      if (data == null) {
+        update();
+        return;
+      }
+      String key = uri.toASCIIString();
+      if (!data.equals(sentImages.get(key))) {
+        images.append(images.length() > 1 ? "," : "").append(js(key)).append(':').append(js(data));
+        sentImages.put(key, data);
+      }
+    }
+    pendingImages = List.copyOf(still);
+    if (images.length() > 1) {
+      webView.getEngine().executeScript("__markdownfx.addImages(" + images.append('}') + ")");
+    }
+  }
+
+  /**
+   * Forgets this view's localhost images, and those refused, and reads them again; other views keep theirs. {@link
+   * #load(URI)} does this too. Local images are read again whenever their file's time or size changes.
+   */
+  public void refreshImages() {
+    decisions.clear();
+    told.clear();
+    localhostImages.refresh();
+    update();
+  }
+
+  // ------------------------------------------------------------------------------------------------- resources
+
+  /** Why the application's policy refuses {@code request}, or null if it allows it, or there's none. Any thread. */
+  private @Nullable String refuse(ResourceRequest request) {
+    ResourcePolicy current = policy;
+    if (current == null) {
+      return null;
+    }
+    String key = request.kind() + " " + request.resolved();
+    String known = decisions.get(key);
+    if (known == null) {
+      String reason;
+      try {
+        ResourcePolicy.Decision decision = current.check(request);
+        reason = decision.allowed() ? "" : String.valueOf(decision.reason() == null ? "refused" : decision.reason());
+      } catch (RuntimeException e) {
+        reason = "the application's policy failed: " + e;
+      }
+      // Kept only if the policy is still the one that answered
+      if (policy == current) {
+        decisions.put(key, reason);
+      }
+      known = reason;
+    }
+    return known.isEmpty() ? null : "refused by the application: " + known;
+  }
+
+  /** What rendering found, told once for each address and outcome until the document or the rules change. */
+  private void tellSeen(List<MarkdownRenderer.Seen> seen) {
+    Map<String, String> written = new HashMap<>();
+    for (MarkdownRenderer.Seen each : seen) {
+      URI resolved = each.resolved();
+      if (each.source() == ResourceEvent.Source.LOCALHOST && resolved != null) {
+        written.putIfAbsent(resolved.toASCIIString(), each.written());
+      }
+      ResourceEvent.Phase phase = each.phase();
+      if (phase == null || resourceObserver.get() == null) {
+        continue;
+      }
+      if (told.add(phase + " " + each.kind() + " " + each.written() + " " + resolved)) {
+        tell(LocalhostImages.nextId(), each.kind(), each.source(), each.written(), resolved, phase, each.reason(),
+            each.bytes());
+      }
+    }
+    writtenAs = Map.copyOf(written);
+    while (told.size() > 4096) {
+      told.remove(told.iterator().next());
+    }
+  }
+
+  /** Tells the observer, on the JavaFX thread, in the order told; nothing more of an acquisition once it has ended. */
+  private void tell(long id, ResourceEvent.Kind kind, ResourceEvent.Source source, @Nullable String written,
+      @Nullable URI resolved, ResourceEvent.Phase phase, @Nullable String reason, long bytes) {
+    ResourceEvent event =
+        new ResourceEvent(id, kind, source, written, resolved, phase, reason, bytes, java.time.Instant.now());
+    Platform.runLater(() -> {
+      ResourceObserver observer = resourceObserver.get();
+      // Once disposed, only the cancels of what was in flight
+      if (observer == null || ended.contains(id) || (disposed && phase != ResourceEvent.Phase.CANCELLED)) {
+        return;
+      }
+      if (phase != ResourceEvent.Phase.STARTED && phase != ResourceEvent.Phase.PROGRESS) {
+        ended.add(id);
+        while (ended.size() > 4096) {
+          ended.remove(ended.iterator().next());
+        }
+      }
+      try {
+        observer.onResource(event);
+      } catch (RuntimeException e) {
+        // The observer's own trouble: the view goes on
+      }
+    });
+  }
+
+  /**
+   * Told what happens to each resource the view is asked for: images and documents, as {@link ResourceEvent}s, on the
+   * JavaFX thread. Refusals, cache hits and local reads found while rendering are told once for each address until
+   * the document, the policy or {@link #refreshImages()} changes things, not on every keystroke; but an address being
+   * typed is a new address at each keystroke. {@code data:} images aren't acquired, and aren't told.
+   */
+  public final ObjectProperty<ResourceObserver> resourceObserverProperty() {
+    return resourceObserver;
+  }
+
+  public final @Nullable ResourceObserver getResourceObserver() {
+    return resourceObserver.get();
+  }
+
+  public final void setResourceObserver(@Nullable ResourceObserver observer) {
+    resourceObserver.set(observer);
+  }
+
+  /**
+   * The application's say over resources, within what MarkdownFx allows: it can only refuse. Setting it forgets every
+   * earlier answer, and puts the document in again. See {@link ResourcePolicy}.
+   */
+  public final ObjectProperty<ResourcePolicy> resourcePolicyProperty() {
+    return resourcePolicy;
+  }
+
+  public final @Nullable ResourcePolicy getResourcePolicy() {
+    return resourcePolicy.get();
+  }
+
+  public final void setResourcePolicy(@Nullable ResourcePolicy policy) {
+    resourcePolicy.set(policy);
+  }
+
   private void retheme() {
+    if (disposed) {
+      return;
+    }
     if (ready) {
       webView.getEngine()
           .executeScript("__markdownfx.setTheme(" + js(getTheme().css()) + "," + js(mermaidTheme()) + ")");
@@ -177,6 +423,9 @@ public class MarkdownView extends Region {
   }
 
   private void alert(WebEvent<String> event) {
+    if (disposed) {
+      return;
+    }
     URI target = PageText.linkTarget(event.getData(), getBaseUri());
     Consumer<URI> handler = onLinkClicked.get();
     if (target != null && handler != null) {
@@ -196,15 +445,101 @@ public class MarkdownView extends Region {
    */
   public CompletableFuture<Void> load(URI uri) {
     CompletableFuture<Void> done = new CompletableFuture<>();
+    if (disposed) {
+      done.cancel(false);
+      return done;
+    }
     CompletableFuture<Void> superseded = latestLoad;
     latestLoad = done;
     if (superseded != null) {
       superseded.cancel(false);
     }
-    var unused =
-        LocalSource.read(uri)
-            .whenComplete((loaded, failure) -> Platform.runLater(() -> show(done, uri, loaded, failure)));
+    CompletableFuture<LocalSource.Loaded> read = read(uri);
+    var unused = read.whenComplete((loaded, failure) -> show(done, uri, loaded, failure));
+    // Superseded, cancelled or disposed: the transfer stops too
+    var unused2 = done.whenComplete((nothing, failure) -> {
+      if (done.isCancelled()) {
+        read.cancel(true);
+      }
+    });
     return done;
+  }
+
+  /**
+   * Reads Markdown as {@link #load} does, without showing it: for applications that set {@code markdown} themselves,
+   * for example bound to an editor, and then set it and the base together in {@link #batch}. Call it on the JavaFX
+   * thread.
+   *
+   * <p>As with {@code load}, MarkdownFx's rules and then the {@link #setResourcePolicy policy} decide whether it's
+   * read, and the {@link #setResourceObserver observer} is told about it. The future completes on the JavaFX thread,
+   * failing with the reason if it's refused or fails. Cancelling it stops the transfer, and {@link #dispose()} cancels
+   * it. Reads don't supersede each other: cancel an earlier one if a later one replaces it.
+   */
+  public CompletableFuture<LocalSource.Loaded> read(URI uri) {
+    CompletableFuture<LocalSource.Loaded> result = new CompletableFuture<>();
+    if (disposed) {
+      result.cancel(false);
+      return result;
+    }
+    CompletableFuture<LocalSource.Counted> acquired = acquire(uri);
+    var unused = acquired.whenComplete((counted, failure) -> Platform.runLater(() -> {
+      if (disposed) {
+        result.cancel(false);
+      } else if (counted != null) {
+        result.complete(counted.loaded());
+      } else {
+        Throwable cause = failure instanceof java.util.concurrent.CompletionException && failure.getCause() != null
+            ? failure.getCause()
+            : failure;
+        result.completeExceptionally(cause == null ? new IllegalStateException(uri + ": nothing read") : cause);
+      }
+    }));
+    long number = ++readsStarted;
+    reads.put(number, result);
+    var unused2 = result.whenComplete((loaded, failure) -> {
+      reads.remove(number);
+      if (result.isCancelled()) {
+        acquired.cancel(true);
+      }
+    });
+    return result;
+  }
+
+  /** Reads {@code uri} if the rules and the policy allow it, telling the observer. Cancelling it stops the transfer. */
+  private CompletableFuture<LocalSource.Counted> acquire(URI uri) {
+    long id = LocalhostImages.nextId();
+    ResourceEvent.Source source =
+        uri.getScheme() != null && LocalAddresses.lower(uri.getScheme()).equals("file")
+            ? ResourceEvent.Source.FILE
+            : uri.getHost() != null && LocalAddresses.isLoopbackHost(uri.getHost())
+                ? ResourceEvent.Source.LOCALHOST
+                : ResourceEvent.Source.OTHER;
+    // MarkdownFx's rules, then the application's
+    String refusal;
+    try {
+      LocalSource.check(uri);
+      refusal = refuse(new ResourceRequest(ResourceEvent.Kind.MARKDOWN, source, null, uri));
+    } catch (IllegalArgumentException e) {
+      refusal = e.getMessage();
+    }
+    if (refusal != null) {
+      tell(id, ResourceEvent.Kind.MARKDOWN, source, null, uri, ResourceEvent.Phase.REFUSED, refusal, -1);
+      return CompletableFuture.failedFuture(new IllegalArgumentException(refusal));
+    }
+    tell(id, ResourceEvent.Kind.MARKDOWN, source, null, uri, ResourceEvent.Phase.STARTED, null, 0);
+    CompletableFuture<LocalSource.Counted> read = LocalSource.read(uri, bytes ->
+        tell(id, ResourceEvent.Kind.MARKDOWN, source, null, uri, ResourceEvent.Phase.PROGRESS, null, bytes));
+    var unused = read.whenComplete((counted, failure) -> {
+      if (counted != null) {
+        tell(id, ResourceEvent.Kind.MARKDOWN, source, null, uri, ResourceEvent.Phase.COMPLETED, null, counted.bytes());
+      } else if (read.isCancelled()) {
+        tell(id, ResourceEvent.Kind.MARKDOWN, source, null, uri, ResourceEvent.Phase.CANCELLED, null, -1);
+      } else {
+        tell(id, ResourceEvent.Kind.MARKDOWN, source, null, uri, ResourceEvent.Phase.FAILED,
+            failure == null ? null : LocalSource.reason(failure), -1);
+      }
+    });
+    return read;
   }
 
   private void show(
@@ -213,19 +548,29 @@ public class MarkdownView extends Region {
     if (latestLoad == done) {
       latestLoad = null;
     }
-    if (done.isDone()) {
-      // Superseded, or cancelled
+    if (done.isDone() || disposed) {
+      // Superseded, cancelled, or the view is gone
+      done.cancel(false);
       return;
     }
     try {
       if (loaded != null) {
-        setBaseUri(loaded.base());
-        setMarkdown(loaded.markdown());
+        localhostImages.refresh();
+        told.clear();
+        // Together: the old document is never rendered against the new base. The same document again changes
+        // neither, and its images are read again all the same
+        batch(() -> {
+          setBaseUri(loaded.base());
+          setMarkdown(loaded.markdown());
+          changedWhileBatching = true;
+        });
         done.complete(null);
       } else {
         String reason = failure == null ? "it couldn't be read" : LocalSource.reason(failure);
-        setBaseUri(null);
-        setMarkdown(PageText.failed(uri, reason));
+        batch(() -> {
+          setBaseUri(null);
+          setMarkdown(PageText.failed(uri, reason));
+        });
         done.completeExceptionally(failure == null ? new IllegalStateException(reason) : unwrap(failure));
       }
     } catch (RuntimeException e) {
@@ -246,6 +591,71 @@ public class MarkdownView extends Region {
     }
   }
 
+  /**
+   * Makes {@code changes}, for example a new {@code baseUri} and {@code markdown}, and puts the result in the page
+   * once, after all of them: the old Markdown is never rendered against the new base, nor the new against the old, so
+   * no image of either is asked for where it doesn't belong. Bound properties changing inside count too. Batches may
+   * nest. On the JavaFX thread.
+   */
+  public void batch(Runnable changes) {
+    batching++;
+    try {
+      changes.run();
+    } finally {
+      batching--;
+      if (batching == 0 && changedWhileBatching) {
+        changedWhileBatching = false;
+        update();
+      }
+    }
+  }
+
+  /**
+   * Lets go of everything the view holds, for good: loads and image downloads are stopped, exports still waiting are
+   * cancelled, the page releases anything it has and is emptied, and nothing is shown, loaded or reloaded after,
+   * whatever is set. Closing the window or removing the view from the scene does none of this: call it when the view
+   * is no longer wanted. Calling it again does nothing. On the JavaFX thread.
+   */
+  public void dispose() {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    CompletableFuture<Void> load = latestLoad;
+    latestLoad = null;
+    if (load != null) {
+      load.cancel(false);
+    }
+    for (CompletableFuture<LocalSource.Loaded> read : List.copyOf(reads.values())) {
+      read.cancel(false);
+    }
+    localhostImages.close();
+    pendingImages = List.of();
+    sentImages.clear();
+    WebEngine engine = webView.getEngine();
+    if (ready) {
+      try {
+        engine.executeScript("__markdownfx.release()");
+      } catch (RuntimeException e) {
+        // The page is emptied next anyway
+      }
+    }
+    ready = false;
+    loading = false;
+    ownLocation = null;
+    engine.load(null);
+  }
+
+  /** Whether {@link #dispose()} was called. */
+  public boolean isDisposed() {
+    return disposed;
+  }
+
+  /** For MarkdownViewIT: the engine, to look at the page after {@link #dispose()}. */
+  WebEngine engineForTest() {
+    return webView.getEngine();
+  }
+
   /** For MarkdownViewIT: runs {@code script} in the page, or returns null before it's ready. */
   @Nullable Object script(String script) {
     return ready ? webView.getEngine().executeScript(script) : null;
@@ -261,9 +671,36 @@ public class MarkdownView extends Region {
     return sentImages.size();
   }
 
-  /** The page, standing alone, with local images in it, and diagrams as their source: for copying, or saving. */
+  /**
+   * The page, standing alone, with local images in it, the localhost images read already, and diagrams as their
+   * source: for copying, or saving. See {@link #exportHtml()} for all localhost images.
+   */
   public String getHtml() {
-    return PLAIN.toPage(getMarkdown(), getBaseUri(), getTheme());
+    return MarkdownRenderer.page(
+        getTheme(), PLAIN.render(getMarkdown(), getBaseUri(), true, localhostImages, this::refuse).html());
+  }
+
+  /**
+   * The page as {@link #getHtml()} gives it, once every localhost image in it has been read or refused, so they're all
+   * in it. Of the document as it is when this is called, whatever changes meanwhile. Completes on a background thread.
+   */
+  public CompletableFuture<String> exportHtml() {
+    return PLAIN.pageAsync(getMarkdown(), getBaseUri(), getTheme(), localhostImages, this::refuse);
+  }
+
+  /** For MarkdownViewIT: whether this view has {@code uri}, or knows why not. */
+  boolean knowsImage(URI uri) {
+    return localhostImages.find(uri) != null;
+  }
+
+  /** For MarkdownViewIT: the localhost images this view's document has, as told to its cache. */
+  List<URI> wantedImages() {
+    return localhostImages.wanted();
+  }
+
+  /** For MarkdownViewIT: how many localhost image downloads this view has started. */
+  int localhostDownloads() {
+    return localhostImages.started();
   }
 
   @Override

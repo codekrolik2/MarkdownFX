@@ -100,6 +100,34 @@ class LocalSourceTest {
   }
 
   @Test
+  void cancellingAReadStopsItsTransfer() throws Exception {
+    java.util.concurrent.atomic.AtomicInteger sent = new java.util.concurrent.atomic.AtomicInteger();
+    java.util.concurrent.CountDownLatch broken = new java.util.concurrent.CountDownLatch(1);
+    server.createContext("/trickle.md", exchange -> {
+      exchange.getResponseHeaders().add("Content-Type", "text/markdown");
+      exchange.sendResponseHeaders(200, 1000);
+      try (var out = exchange.getResponseBody()) {
+        for (int i = 0; i < 1000; i++) {
+          out.write('x');
+          out.flush();
+          sent.incrementAndGet();
+          Thread.sleep(50);
+        }
+      } catch (java.io.IOException | InterruptedException e) {
+        broken.countDown();
+      }
+    });
+    java.util.concurrent.CompletableFuture<LocalSource.Loaded> read = LocalSource.read(URI.create(at + "/trickle.md"));
+    long until = System.nanoTime() + 10_000_000_000L;
+    while (sent.get() < 2 && System.nanoTime() < until) {
+      Thread.sleep(20);
+    }
+    assertTrue(read.cancel(true));
+    assertTrue(broken.await(15, TimeUnit.SECONDS), "still sending: " + sent.get());
+    assertTrue(sent.get() < 1000, "sent " + sent.get());
+  }
+
+  @Test
   void readsLocalFiles(@TempDir Path folder) throws Exception {
     Path file = Files.writeString(folder.resolve("notes.md"), "# Notes");
     LocalSource.Loaded loaded = read(file.toUri().toString());

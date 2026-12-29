@@ -1,14 +1,8 @@
 package com.flower.markdownfx;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.UncheckedIOException;
-import java.net.InetAddress;
 import java.net.URI;
-import java.net.UnknownHostException;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.CodingErrorAction;
@@ -16,13 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import javax.annotation.Nullable;
 
 /**
@@ -43,37 +34,67 @@ public final class LocalSource {
   /** The Markdown, and where relative addresses in it are. */
   public record Loaded(String markdown, URI base) {}
 
-  private static final ExecutorService READERS =
-      Executors.newCachedThreadPool(
-          task -> {
-            Thread thread = new Thread(task, "markdownfx-reader");
-            thread.setDaemon(true);
-            return thread;
-          });
-
-  private static final HttpClient HTTP =
-      HttpClient.newBuilder()
-          .followRedirects(HttpClient.Redirect.NEVER)
-          .proxy(HttpClient.Builder.NO_PROXY)
-          .connectTimeout(Duration.ofSeconds(10))
-          .executor(READERS)
-          .build();
-
   /**
    * Reads {@code uri} in the background. Fails with an {@link IllegalArgumentException} saying why, if it may not be
-   * read, or with an {@link IOException}.
+   * read, or with an {@link IOException}. Cancelling the future stops an http or https transfer.
    */
   public static CompletableFuture<Loaded> read(URI uri) {
+    CompletableFuture<Counted> counted = read(uri, bytes -> {});
+    CompletableFuture<Loaded> loaded = counted.thenApply(Counted::loaded);
+    var unused = loaded.whenComplete((markdown, failure) -> {
+      if (loaded.isCancelled()) {
+        counted.cancel(true);
+      }
+    });
+    return loaded;
+  }
+
+  /** What was read, and how many bytes. */
+  record Counted(Loaded loaded, long bytes) {}
+
+  /**
+   * As {@link #read(URI)}, with the bytes, and {@code progress} told the bytes read so far, at most every 250 ms, for
+   * http and https. Cancelling it stops the transfer.
+   */
+  static CompletableFuture<Counted> read(URI uri, java.util.function.LongConsumer progress) {
     try {
       check(uri);
     } catch (IllegalArgumentException e) {
       return CompletableFuture.failedFuture(e);
     }
     if (LocalAddresses.lower(uri.getScheme()).equals("file")) {
-      return CompletableFuture.supplyAsync(() -> readFile(uri), READERS);
+      return CompletableFuture.supplyAsync(() -> readFile(uri), LoopbackHttp.READERS);
     }
-    return CompletableFuture.runAsync(() -> resolvesToLoopback(uri), READERS)
-        .thenCompose(nothing -> readHttp(uri));
+    CompletableFuture<LoopbackHttp.Fetched> transfer =
+        LoopbackHttp.transfer(
+                uri,
+                "text/markdown, text/x-markdown;q=0.9, text/plain;q=0.8",
+                TYPES,
+                "Markdown and plain text",
+                MAX_BYTES,
+                Duration.ofSeconds(30),
+                progress)
+            .result();
+    CompletableFuture<Counted> loaded = new CompletableFuture<>();
+    var unused = transfer.whenComplete((fetched, failure) -> {
+      if (fetched == null) {
+        loaded.completeExceptionally(failure == null ? new IllegalStateException(uri + ": nothing read") : failure);
+        return;
+      }
+      try {
+        loaded.complete(new Counted(
+            new Loaded(decode(fetched.bytes(), charset(fetched.contentType())), uri), fetched.bytes().length));
+      } catch (RuntimeException e) {
+        loaded.completeExceptionally(e);
+      }
+    });
+    // A transformed future wouldn't pass a cancel on: this one stops the transfer
+    var unused2 = loaded.whenComplete((markdown, failure) -> {
+      if (loaded.isCancelled()) {
+        transfer.cancel(true);
+      }
+    });
+    return loaded;
   }
 
   /** Refuses with the reason, if {@code uri} may not be read. */
@@ -96,22 +117,8 @@ public final class LocalSource {
     }
   }
 
-  private static void resolvesToLoopback(URI uri) {
-    String host = uri.getHost();
-    String bare = host.startsWith("[") ? host.substring(1, host.length() - 1) : host;
-    try {
-      InetAddress[] addresses = InetAddress.getAllByName(bare);
-      for (InetAddress address : addresses) {
-        if (!address.isLoopbackAddress()) {
-          throw new IllegalArgumentException(uri + ": " + host + " is also " + address.getHostAddress() + ", not this machine");
-        }
-      }
-    } catch (UnknownHostException e) {
-      throw new IllegalArgumentException(uri + ": " + host + " isn't known", e);
-    }
-  }
 
-  private static Loaded readFile(URI uri) {
+  private static Counted readFile(URI uri) {
     Path path = Path.of(URI.create("file://" + uri.getRawPath()));
     try {
       if (!Files.isRegularFile(path)) {
@@ -121,47 +128,18 @@ public final class LocalSource {
         throw new IllegalArgumentException(uri + " is larger than " + MAX_BYTES / 1024 / 1024 + " MB");
       }
       Path parent = path.toAbsolutePath().getParent();
-      return new Loaded(decode(Files.readAllBytes(path), StandardCharsets.UTF_8), (parent == null ? path : parent).toUri());
+      byte[] bytes = Files.readAllBytes(path);
+      return new Counted(
+          new Loaded(decode(bytes, StandardCharsets.UTF_8), (parent == null ? path : parent).toUri()), bytes.length);
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
   }
 
-  private static CompletableFuture<Loaded> readHttp(URI uri) {
-    HttpRequest request =
-        HttpRequest.newBuilder(uri)
-            .timeout(Duration.ofSeconds(30))
-            .header("Accept", "text/markdown, text/x-markdown;q=0.9, text/plain;q=0.8")
-            .GET()
-            .build();
-    return HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream())
-        .thenApply(
-            response -> {
-              try (InputStream body = response.body()) {
-                if (response.statusCode() != 200) {
-                  throw new IllegalArgumentException(uri + ": the server answered " + response.statusCode()
-                      + (response.statusCode() / 100 == 3 ? ", a redirect, which isn't followed" : ""));
-                }
-                String type = response.headers().firstValue("Content-Type").orElse("");
-                if (!TYPES.contains(mediaType(type))) {
-                  throw new IllegalArgumentException(uri + ": it's " + (type.isEmpty() ? "of no type" : type)
-                      + ", and only Markdown and plain text are read");
-                }
-                byte[] bytes = body.readNBytes(MAX_BYTES + 1);
-                if (bytes.length > MAX_BYTES) {
-                  throw new IllegalArgumentException(uri + " is larger than " + MAX_BYTES / 1024 / 1024 + " MB");
-                }
-                return new Loaded(decode(bytes, charset(type)), uri);
-              } catch (IOException e) {
-                throw new UncheckedIOException(e);
-              }
-            });
-  }
 
   /** {@code text/markdown} of {@code text/markdown; charset=utf-8}. */
   static String mediaType(String contentType) {
-    int semicolon = contentType.indexOf(';');
-    return (semicolon < 0 ? contentType : contentType.substring(0, semicolon)).strip().toLowerCase(Locale.ROOT);
+    return LoopbackHttp.mediaType(contentType);
   }
 
   /** The charset the content type names, or UTF-8. */

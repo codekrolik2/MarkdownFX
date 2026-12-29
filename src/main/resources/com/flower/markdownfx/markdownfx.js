@@ -65,6 +65,36 @@ window.__markdownfx = (function () {
     }
   }, true);
 
+  // Any media element lets go of what it holds: removing it, or replacing the body, wouldn't. The page is given none,
+  // and its policy loads none, but whatever got in is released all the same.
+  var releaseMedia = function () {
+    var media = document.querySelectorAll('audio, video');
+    for (var i = 0; i < media.length; i++) {
+      try {
+        media[i].pause();
+        media[i].removeAttribute('src');
+        var sources = media[i].querySelectorAll('source');
+        for (var j = 0; j < sources.length; j++) {
+          sources[j].removeAttribute('src');
+        }
+        media[i].load();
+      } catch (e) {
+        // Released as far as it goes
+      }
+    }
+  };
+
+  // Before the view goes: nothing kept, nothing waiting
+  var release = function () {
+    releaseMedia();
+    if (timer !== null) {
+      window.clearTimeout(timer);
+      timer = null;
+    }
+    generation++;
+    wanted = null;
+  };
+
   var update = function (html, more, keep, theme) {
     var kept = {};
     for (var k = 0; k < keep.length; k++) {
@@ -80,6 +110,7 @@ window.__markdownfx = (function () {
     images = kept;
     mermaidTheme = theme;
     keepScroll();
+    releaseMedia();
     document.body.innerHTML = html;
     var locals = document.querySelectorAll('img[data-local]');
     for (var i = 0; i < locals.length; i++) {
@@ -91,6 +122,29 @@ window.__markdownfx = (function () {
       }
     }
     diagrams();
+    restoreLater();
+  };
+
+  // Localhost images Java has read since the body was put in: only data: images, only where the body has a place
+  var addImages = function (more) {
+    var locals = document.querySelectorAll('img[data-local]');
+    for (var key in more) {
+      if (!Object.prototype.hasOwnProperty.call(more, key)) {
+        continue;
+      }
+      var data = more[key];
+      if (typeof data !== 'string' || data.indexOf('data:image/') !== 0) {
+        continue;
+      }
+      images[key] = data;
+      for (var i = 0; i < locals.length; i++) {
+        if (locals[i].getAttribute('data-local') === key) {
+          locals[i].addEventListener('load', restore);
+          locals[i].classList.remove('markdownfx-pending');
+          locals[i].setAttribute('src', data);
+        }
+      }
+    }
     restoreLater();
   };
 
@@ -294,6 +348,8 @@ window.__markdownfx = (function () {
 
   return {
     update: update,
+    addImages: addImages,
+    release: release,
     mermaidLoaded: mermaidLoaded,
     setTheme: setTheme,
     stopKeeping: stopKeeping,

@@ -25,12 +25,26 @@ view.load(URI.create("http://localhost:8080/notes.md"))   // sets markdown and b
 `load` sets `markdown` and `baseUri` itself, so it can't be used while either is bound. A later `load` cancels an earlier one.
 
 - **Diagrams:** ```` ```mermaid ```` fences are drawn by [Mermaid](https://mermaid.js.org) 13, bundled in the jar, while `mermaidEnabled`, which it is by default. They're drawn after typing pauses, and kept until they change.
-- **Images and media:** images come from local files and localhost. An image-style link to `.mp4`, `.mp3`, `.m4a` or `.wav` becomes a player.
+- **Images:** from local files and localhost, read by Java and put in as `data:`. Localhost images arrive in the background, at most four downloads at once, each address once, and kept per view; `refreshImages()` reads them again.
+- **Media:** audio and video are never put in the page. An image-style link to `.mp4`, `.mp3`, `.m4a` or `.wav` shows as a placeholder for now; a JavaFX player outside the page is to come.
+- **`dispose()`** stops the view's downloads and empties its page for good. Closing the window doesn't: call it when the view goes.
+- **`batch(...)`** changes `baseUri` and `markdown` together, so the old document is never shown against the new base. **`read(URI)`** reads a document as `load` does without showing it, for an application whose `markdown` is bound.
+- **`setResourceObserver`** is told what happens to each document and image, and **`setResourcePolicy`** can refuse any of them, within what MarkdownFx allows. See [LOCAL-ONLY.md](LOCAL-ONLY.md).
+- **Saving:** `getHtml()` gives a page standing alone, with the images read so far; `exportHtml()` waits for every localhost image first.
 - **Updates:** the page is loaded once, and changes replace its body, keeping the scroll.
 - **Links** never navigate the view. Those to an anchor in the page scroll to it, and the others go to `onLinkClicked`.
 - **`MarkdownRenderer`** gives the HTML, or a whole page, without JavaFX. **`LocalSource`** reads Markdown from a file or localhost, without JavaFX.
 
-It's made for local use only: nothing from the network, and from local files and localhost only Markdown, images and media. No script is ever loaded, from anywhere. How that's enforced is in [LOCAL-ONLY.md](LOCAL-ONLY.md).
+It's made for local use only: nothing from the network, and from local files and localhost only Markdown, images and media. Java does all the reading: the WebView itself requests nothing over `http` or `https`, not even from localhost, reads no file and loads no media, and no script is ever loaded, from anywhere.
+
+```
+Local files ─────────┐
+                     ├── Java validation and loading ──► WebView
+Localhost services ──┘                                      │
+                                                            ✕ Direct HTTP/HTTPS
+```
+
+These are restrictions inside the application, not operating-system network isolation. How they're enforced, and what's outside them, is in [LOCAL-ONLY.md](LOCAL-ONLY.md).
 
 ## Build
 
@@ -38,7 +52,7 @@ Needs JDK 17 and Gradle 8.14. Error Prone and NullAway check the code.
 
 ```sh
 gradle build
-gradle :MarkdownFxDemo:run    # an editor with the preview beside it, and Open URL for localhost
+gradle :MarkdownFxDemo:run    # an editor with the preview beside it, Open URL for localhost, and Reload
 ```
 
 ## License

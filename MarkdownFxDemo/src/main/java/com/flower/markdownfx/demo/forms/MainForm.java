@@ -10,8 +10,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CompletableFuture;
 import javafx.application.HostServices;
-import javafx.application.Platform;
 import javafx.fxml.FXML;
 import javafx.scene.control.Alert;
 import javafx.scene.control.CheckBox;
@@ -33,6 +33,10 @@ public class MainForm {
   @Nullable Stage mainStage;
   /** Only the latest open shows: an earlier one that finishes later is ignored. */
   private long opens;
+  /** The document being opened, cancelled by a later one. */
+  private @Nullable CompletableFuture<LocalSource.Loaded> opening;
+  private @Nullable URI lastOpened;
+  private String lastName = "";
 
   public void init(Stage mainStage, HostServices hostServices) throws IOException {
     this.mainStage = mainStage;
@@ -90,23 +94,54 @@ public class MainForm {
     open(uri, written);
   }
 
+  /** Lets go of the preview: its downloads, and its page. */
+  public void dispose() {
+    MarkdownView view = preview;
+    if (view != null) {
+      view.dispose();
+    }
+  }
+
+  /** Reads the document opened last again, with its localhost images; or just the images, if none was opened. */
+  @FXML
+  void onReload() {
+    URI last = lastOpened;
+    if (last != null) {
+      open(last, lastName);
+    }
+    requireNonNull(preview).refreshImages();
+  }
+
   private void open(URI uri, String name) {
     long mine = ++opens;
-    var unused = LocalSource.read(uri).whenComplete((loaded, failure) -> Platform.runLater(() -> {
-      if (mine != opens) {
+    lastOpened = uri;
+    lastName = name;
+    // Through the view: its policy decides, its observer is told, and disposing it cancels the read
+    CompletableFuture<LocalSource.Loaded> earlier = opening;
+    if (earlier != null) {
+      earlier.cancel(false);
+    }
+    CompletableFuture<LocalSource.Loaded> read = requireNonNull(preview).read(uri);
+    opening = read;
+    var unused = read.whenComplete((loaded, failure) -> {
+      if (mine != opens || read.isCancelled()) {
         return;
       }
+      opening = null;
       if (loaded == null) {
         String reason = failure == null ? "" : LocalSource.reason(failure);
         new Alert(Alert.AlertType.ERROR, "Not opened: " + reason).showAndWait();
         return;
       }
-      requireNonNull(preview).setBaseUri(loaded.base());
       TextArea editor = requireNonNull(this.editor);
-      editor.setText(loaded.markdown());
+      // Base and text together: the old text is never rendered against the new base
+      requireNonNull(preview).batch(() -> {
+        requireNonNull(preview).setBaseUri(loaded.base());
+        editor.setText(loaded.markdown());
+      });
       editor.positionCaret(0);
       requireNonNull(mainStage).setTitle("MarkdownFx - " + name);
-    }));
+    });
   }
 
   @FXML

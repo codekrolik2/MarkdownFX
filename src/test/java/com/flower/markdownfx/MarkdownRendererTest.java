@@ -126,13 +126,13 @@ class MarkdownRendererTest {
         "img-src data: file:")) {
       assertFalse(policy.contains(never), never + " in " + policy);
     }
+    // Exactly this: no http or https source at all, not even localhost, which Java reads instead
+    assertEquals("default-src 'none'; img-src data:; media-src 'none'; style-src 'unsafe-inline'; font-src data:;"
+        + " base-uri 'none'; form-action 'none'", policy);
+    assertFalse(policy.contains("file:"), "no file: at all");
     for (String part : policy.split(";", -1)) {
       for (String source : part.strip().split(" ", -1)) {
-        // No whole scheme, and no wildcard host
-        assertFalse(List.of("http:", "https:", "*", "ftp:", "jar:", "blob:", "filesystem:").contains(source), source);
-        if (source.contains("://")) {
-          assertTrue(source.matches("https?://(localhost|127\\.0\\.0\\.1):\\*"), source);
-        }
+        assertFalse(source.contains("http") || source.contains("://") || source.contains("*"), source);
       }
     }
   }
@@ -208,23 +208,69 @@ class MarkdownRendererTest {
   }
 
   @Test
-  void localhostImagesComeFromThere() {
-    String html = renderer.toHtml("![a](http://localhost:8080/a.png) ![b](https://127.0.0.1/b.png)\n");
-    assertTrue(html.contains("src=\"http://localhost:8080/a.png\""), html);
-    assertTrue(html.contains("src=\"https://127.0.0.1/b.png\""), html);
-    String relative = renderer.toHtml("![c](img/c.png)\n", URI.create("http://127.0.0.1:9000/docs/readme.md"));
-    assertTrue(relative.contains("src=\"http://127.0.0.1:9000/docs/img/c.png\""), relative);
+  void exportsAreRenderedInTheBackgroundEvenWhenEverythingIsKnown(@TempDir Path folder) throws Exception {
+    Files.write(folder.resolve("local.png"), new byte[] {1, 2, 3});
+    Thread caller = Thread.currentThread();
+    List<Thread> asked = new java.util.concurrent.CopyOnWriteArrayList<>();
+    MarkdownRenderer.Gate gate = request -> {
+      asked.add(Thread.currentThread());
+      return null;
+    };
+    LocalhostImages images = new LocalhostImages(() -> {});
+    String page = new MarkdownRenderer()
+        .pageAsync("![local](local.png)\n", folder.toUri(), Theme.LIGHT, images, gate)
+        .get(10, java.util.concurrent.TimeUnit.SECONDS);
+    assertTrue(page.contains("data:image/png"));
+    assertFalse(asked.isEmpty());
+    assertTrue(asked.stream().noneMatch(caller::equals), "rendered on the caller's thread");
+  }
+
+  @Test
+  void localhostImagesAreNeverAddressedToThePage() {
+    URI a = URI.create("http://localhost:8080/a.png");
+    URI b = URI.create("https://127.0.0.1/b.png");
+    URI c = URI.create("http://127.0.0.1:9000/docs/img/c.png");
+    String markdown = "![a](http://localhost:8080/a.png) ![b](https://127.0.0.1/b.png) ![c](img/c.png)\n";
+    URI base = URI.create("http://127.0.0.1:9000/docs/readme.md");
+    String data = "data:image/png;base64,AAAA";
+    MarkdownRenderer.ImageLookup lookup =
+        uri -> uri.equals(a) ? new MarkdownRenderer.Found(data, null)
+            : uri.equals(b) ? new MarkdownRenderer.Found(null, "the server answered 404") : null;
+
+    // In the view: a by key, b refused, c to come, and no http source anywhere
+    MarkdownRenderer.Rendered live = renderer.render(markdown, base, false, lookup);
+    assertEquals(java.util.Map.of(a.toString(), data), live.images());
+    assertEquals(List.of(c), live.pending());
+    assertEquals(List.of(a, b, c), live.localhost(), "all of them, known or not");
+    assertTrue(live.html().contains("data-local=\"" + a + "\""), live.html());
+    assertTrue(live.html().contains("b (not loaded)") && live.html().contains("the server answered 404"), live.html());
+    assertTrue(live.html().contains("class=\"markdownfx-pending\" data-local=\"" + c + "\""), live.html());
+    assertFalse(live.html().contains("src="), live.html());
+
+    // Standing alone: what's known is in it, the rest not loaded
+    MarkdownRenderer.Rendered alone = renderer.render(markdown, base, true, lookup);
+    assertTrue(alone.html().contains("src=\"" + data + "\""), alone.html());
+    assertTrue(alone.html().contains("c (not loaded)") && alone.html().contains("not downloaded yet"), alone.html());
+    assertFalse(alone.html().contains("src=\"http"), alone.html());
+    // A renderer of its own downloads nothing by itself
+    assertFalse(renderer.toHtml(markdown, base).contains("src=\"http"));
   }
 
   @Test
   void mediaBecomePlayers(@TempDir Path folder) {
-    String html = renderer.toHtml("![clip](clip.mp4) ![song](song.mp3) ![web](web.webm)\n", folder.toUri());
+    // Never a player in the page, which may load no media: local, localhost or data:
+    String html = renderer.toHtml("![clip](clip.mp4) ![song](audio/song.mp3) ![web](web.webm)\n", folder.toUri());
     String at = folder.toUri().getRawPath();
-    assertTrue(html.contains("<video controls=\"\" preload=\"metadata\" src=\"file://" + at + "clip.mp4\">clip</video>"), html);
-    assertTrue(html.contains("<audio controls=\"\" preload=\"metadata\" src=\"file://" + at + "song.mp3\">song</audio>"), html);
+    assertTrue(html.contains("data-media=\"video\" title=\"Video\">clip (video isn't played here yet)</span>"), html);
+    assertTrue(html.contains("data-media=\"audio\" title=\"Audio\">song (audio isn't played here yet)</span>"), html);
     assertTrue(html.contains("<a href=\"file://" + at + "web.webm\">web (can't be played here)</a>"), html);
-    assertFalse(renderer.toHtml("![clip](https://example.com/clip.mp4)\n").contains("<video"));
-    assertTrue(renderer.toHtml("![clip](http://localhost:8080/clip.mp4)\n").contains("src=\"http://localhost:8080/clip.mp4\""));
+    String localhost = renderer.toHtml("![clip](videos/demo.mp4) ![tone](data:audio/wav;base64,AAAA)\n",
+        URI.create("http://localhost:8080/docs/readme.md"));
+    for (String page : List.of(html, localhost, renderer.render("![clip](clip.mp4)", folder.toUri(), false).html())) {
+      assertFalse(page.contains("<video") || page.contains("<audio") || page.contains("src="), page);
+    }
+    assertTrue(localhost.contains("clip (video isn't played here yet)") && localhost.contains("tone (audio"), localhost);
+    assertFalse(renderer.toHtml("![clip](https://example.com/clip.mp4)\n").contains("data-media"));
   }
 
   @Test

@@ -23,7 +23,11 @@ public class DemoApp extends Application {
     MainForm mainForm = fxmlLoader.getController();
     mainForm.init(mainStage, getHostServices());
 
-    mainStage.setOnHidden(event -> Platform.exit());
+    mainStage.setOnHidden(event -> {
+      // Closing the window doesn't release the view: dispose of it, then leave
+      mainForm.dispose();
+      Platform.exit();
+    });
     mainStage.setTitle("MarkdownFx");
     mainStage.setScene(new Scene(rootNode, 1200, 800));
     mainStage.setResizable(true);

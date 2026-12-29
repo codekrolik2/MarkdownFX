@@ -21,6 +21,7 @@
             <Separator/>
             <TextField fx:id="urlField" promptText="file:///… or http://localhost:…/doc.md" prefColumnCount="36" onAction="#onOpenUrl"/>
             <Button text="Open URL" onAction="#onOpenUrl"/>
+            <Button text="Reload" onAction="#onReload"/>
         </ToolBar>
     </top>
     <center>
