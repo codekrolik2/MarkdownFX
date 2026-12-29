@@ -37,6 +37,18 @@ Let users open an ordinary `.m3u` or `.m3u8` playlist directly or select one in 
 - [ ] Apply the resource policy and observer to the playlist and each track. Allow local files and permitted localhost sources only. Stream localhost tracks through the private relay and keep WebView's `media-src 'none'` policy.
 - [ ] Test direct opening, Markdown references, relative paths, track changes, blocked remote entries and HLS detection. Document a sample playlist in the README.
 
+## Attachment downloads with confirmation
+
+Let readers save a local file or a file served on localhost after confirming the source and choosing a destination.
+
+- [ ] Keep downloads disabled until the host application enables them. Consider `[Download report](files/report.pdf "download")` for explicit download links. Preserve ordinary link behavior.
+- [ ] On click, resolve the address in Java, apply the existing local file and localhost rules, and check `ResourcePolicy` with `Kind.DOWNLOAD`. Keep WebView's policy unchanged.
+- [ ] Show a JavaFX confirmation dialog with the file name, resolved source, a reminder to trust the source, and **Cancel** and **Download** buttons. Let the host customize the dialog.
+- [ ] After **Download**, open **Save As**. Wait until the reader chooses a destination before reading the source or making any HTTP request, including a size check. Cancelling either dialog leaves files untouched.
+- [ ] Stream large files to disk in Java with bounded memory, no redirects and no proxy. Show progress and **Cancel** below the preview. Show bytes received and a percentage when the total is known. Report transfers through `ResourceObserver`.
+- [ ] On cancellation or failure, stop the transfer and remove partial data without damaging an existing destination file. On success, offer **Show in folder**. Never open or execute the file automatically.
+- [ ] Test both cancellation points, policy refusals, zero requests before approval, large and unknown-size transfers, progress and partial-file cleanup. Document the flow in the README.
+
 ## Markdown extensions to consider
 
 Consider supporting the following features while preserving offline rendering and Java-controlled resource loading.
