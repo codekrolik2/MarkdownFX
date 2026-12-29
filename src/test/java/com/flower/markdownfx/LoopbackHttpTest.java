@@ -126,6 +126,44 @@ class LoopbackHttpTest {
   }
 
   @Test
+  void cancellingARequestStillWaitingForItsAnswerClosesIt() throws Exception {
+    // A server that takes the request and never answers: when the connection closes is when it's let go of
+    CountDownLatch asked = new CountDownLatch(1);
+    CountDownLatch closed = new CountDownLatch(1);
+    try (java.net.ServerSocket silent =
+        new java.net.ServerSocket(0, 50, InetAddress.getByAddress(new byte[] {127, 0, 0, 1}))) {
+      Thread server = new Thread(() -> {
+        try (java.net.Socket socket = silent.accept()) {
+          java.io.InputStream in = socket.getInputStream();
+          StringBuilder request = new StringBuilder();
+          int c;
+          while (request.indexOf("\r\n\r\n") < 0 && (c = in.read()) >= 0) {
+            request.append((char) c);
+          }
+          asked.countDown();
+          while (in.read() >= 0) {
+            // Never answers; reads until the client hangs up
+          }
+          closed.countDown();
+        } catch (IOException e) {
+          closed.countDown();
+        }
+      });
+      server.setDaemon(true);
+      server.start();
+      LocalhostImages.Download download = LocalhostImages.download(
+          URI.create("http://127.0.0.1:" + silent.getLocalPort() + "/never.png"), bytes -> {});
+      assertTrue(asked.await(10, TimeUnit.SECONDS), "never asked");
+      long cancelled = System.nanoTime();
+      assertTrue(download.data().cancel(true));
+      assertTrue(closed.await(5, TimeUnit.SECONDS), "the request is still waiting for its answer");
+      double took = (System.nanoTime() - cancelled) / 1e9;
+      assertTrue(took < 1, "closed after " + took + " s");
+      download.ended().get(5, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
   void onlyLoopbackIsAsked() {
     for (String address : new String[] {"http://example.com/a.png", "http://10.0.0.1/a.png", "http://localhost.example/a.png"}) {
       ExecutionException e =

@@ -93,6 +93,7 @@ final class LoopbackHttp {
     CompletableFuture<Fetched> result = new CompletableFuture<>();
     CompletableFuture<Void> ended = new CompletableFuture<>();
     AtomicReference<InputStream> body = new AtomicReference<>();
+    AtomicReference<CompletableFuture<?>> waiting = new AtomicReference<>();
     ScheduledFuture<?> alarm =
         WATCHDOG.schedule(
             () -> {
@@ -101,13 +102,17 @@ final class LoopbackHttp {
             },
             deadline.toMillis(),
             TimeUnit.MILLISECONDS);
-    // However it ends, by the deadline or a cancel too, the transfer stops: a body being read is closed. One not
-    // answered yet is closed as soon as it is (below): cancelling HttpClient's future wouldn't stop the exchange, only
-    // lose its answer, which then nothing would close. The request's timeout bounds the wait.
+    // However it ends, by the deadline or a cancel too, the transfer stops: a body being read is closed, and a request
+    // still waiting for its answer is cancelled, which closes its connection (measured on JDK 17). An answer that comes
+    // anyway is closed as soon as it does (below).
     var unused = result.whenComplete(
         (fetched, failure) -> {
           alarm.cancel(false);
           closeQuietly(body.getAndSet(null));
+          CompletableFuture<?> sent = waiting.getAndSet(null);
+          if (sent != null) {
+            sent.cancel(true);
+          }
         });
     HttpRequest request =
         HttpRequest.newBuilder(uri).timeout(deadline).header("Accept", accept).GET().build();
@@ -126,6 +131,11 @@ final class LoopbackHttp {
           }
           CompletableFuture<HttpResponse<InputStream>> sent =
               HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream());
+          waiting.set(sent);
+          if (result.isDone() && waiting.compareAndSet(sent, null)) {
+            // Ended while it was being sent
+            sent.cancel(true);
+          }
           var unused2 = sent.whenCompleteAsync(
               (response, failure) -> {
                 try {

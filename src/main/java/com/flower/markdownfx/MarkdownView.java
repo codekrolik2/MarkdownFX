@@ -318,7 +318,8 @@ public class MarkdownView extends Region {
     if (old != null && !old.isOver()) {
       old.end("another was played");
     }
-    // The rules were applied when it was rendered; the policy is asked again, as it may have changed since
+    // The rules were applied when it was rendered. The policy's decision is checked again: usually the one kept from
+    // rendering, but a policy set since then has cleared those, so its own answer counts
     String refusal =
         refuse(new ResourceRequest(ResourceEvent.Kind.MEDIA, item.source(), item.written(), item.resolved()));
     if (refusal != null) {
