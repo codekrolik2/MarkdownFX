@@ -9,3 +9,4 @@ Copyright 2000-2019 JetBrains s.r.o., licensed under the Apache License 2.0 (see
 
 default.css and darcula.css were adapted by JetBrains from github-markdown-css,
 Copyright (c) Sindre Sorhus, under the MIT License, which is in their headers.
+markdownfx-light.css and markdownfx-dark.css are MarkdownFx's own.

@@ -1,6 +1,6 @@
 # MarkdownFx
 
-A JavaFX control that shows Markdown as GitHub does: `MarkdownView`, a `WebView` with the style sheets of IntelliJ IDEA's Markdown preview, light and dark. Parsed by [commonmark-java](https://github.com/commonmark/commonmark-java), with tables, strikethrough, task lists, autolinks and ids on headings.
+A JavaFX control that shows Markdown as GitHub does: `MarkdownView`, a `WebView` with the style sheets of IntelliJ IDEA's Markdown preview, light and dark. Parsed by [commonmark-java](https://github.com/commonmark/commonmark-java), with GitHub's tables, strikethrough, task lists, autolinks, footnotes and alerts (`> [!NOTE]`), and ids on headings.
 
 ```java
 MarkdownView view = new MarkdownView("# Hello");

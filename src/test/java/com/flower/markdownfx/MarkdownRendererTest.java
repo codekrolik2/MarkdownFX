@@ -23,6 +23,8 @@ class MarkdownRendererTest {
     assertTrue(html.contains("<ul data-line=\"5\">"), html);
     // Only the top level: not the items
     assertFalse(html.contains("<li data-line"), html);
+    String code = renderer.toHtml("```\nx\n```\n");
+    assertTrue(code.contains("<pre data-line=\"0\"><code>"), code);
   }
 
   @Test
@@ -77,6 +79,26 @@ class MarkdownRendererTest {
   void bothThemesAreThere() {
     for (Theme theme : Theme.values()) {
       assertTrue(theme.css().contains(".markdown-body"), theme.name());
+    }
+  }
+
+  @Test
+  void hasGitHubsAlertsAndFootnotes() {
+    String html = renderer.toHtml("> [!WARNING]\n> Careful.\n\nText[^1].\n\n[^1]: The note.\n");
+    assertTrue(html.contains("class=\"markdown-alert markdown-alert-warning\" data-alert-type=\"warning\" data-line=\"0\""), html);
+    // Only the outermost tag says the line
+    assertTrue(html.contains("<p class=\"markdown-alert-title\">Warning</p>"), html);
+    assertTrue(html.contains("<a href=\"#fn-1\""), html);
+    assertTrue(html.contains("<section class=\"footnotes\""), html);
+    assertTrue(html.contains("<li id=\"fn-1\">"), html);
+    assertTrue(html.contains("aria-label=\"Back to reference 1\">"), html);
+  }
+
+  @Test
+  void bothThemesStyleAlertsAndFootnotes() {
+    for (Theme theme : Theme.values()) {
+      assertTrue(theme.css().contains(".markdown-alert-warning"), theme.name());
+      assertTrue(theme.css().contains(".footnotes"), theme.name());
     }
   }
 }

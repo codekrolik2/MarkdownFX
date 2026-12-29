@@ -24,7 +24,7 @@ javafx {
     configuration = 'api'
 }
 
-def commonmark = '0.21.0'
+def commonmark = '0.33.0'
 
 dependencies {
     implementation "org.commonmark:commonmark:$commonmark"
@@ -33,6 +33,8 @@ dependencies {
     implementation "org.commonmark:commonmark-ext-task-list-items:$commonmark"
     implementation "org.commonmark:commonmark-ext-autolink:$commonmark"
     implementation "org.commonmark:commonmark-ext-heading-anchor:$commonmark"
+    implementation "org.commonmark:commonmark-ext-footnotes:$commonmark"
+    implementation "org.commonmark:commonmark-ext-gfm-alerts:$commonmark"
 
     // Error Prone 2.42 is the last that runs on Java 17
     errorprone "com.google.errorprone:error_prone_core:2.42.0"

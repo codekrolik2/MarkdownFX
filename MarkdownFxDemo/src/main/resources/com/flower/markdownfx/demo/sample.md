@@ -8,6 +8,7 @@ A JavaFX view of **Markdown**, styled as GitHub shows it. Type on the left; the 
 - [Lists](#lists)
 - [Tables](#tables)
 - [Code](#code)
+- [Alerts and footnotes](#alerts-and-footnotes)
 
 ## Text
 
@@ -43,6 +44,16 @@ HTML is shown as text, not run: <b>this isn't bold</b>.
 MarkdownView view = new MarkdownView("# Hello");
 view.setOnLinkClicked(uri -> getHostServices().showDocument(uri.toString()));
 ```
+
+## Alerts and footnotes
+
+> [!NOTE]
+> Parsed by commonmark-java[^parser], styled by IntelliJ IDEA's preview.
+
+> [!WARNING]
+> HTML in the Markdown is shown as text.
+
+[^parser]: https://github.com/commonmark/commonmark-java
 
 ---
 

@@ -6,6 +6,8 @@ import java.util.Map;
 import javax.annotation.Nullable;
 import org.commonmark.Extension;
 import org.commonmark.ext.autolink.AutolinkExtension;
+import org.commonmark.ext.footnotes.FootnotesExtension;
+import org.commonmark.ext.gfm.alerts.AlertsExtension;
 import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension;
 import org.commonmark.ext.gfm.tables.TablesExtension;
 import org.commonmark.ext.heading.anchor.HeadingAnchorExtension;
@@ -21,7 +23,8 @@ import org.commonmark.renderer.html.AttributeProvider;
 import org.commonmark.renderer.html.HtmlRenderer;
 
 /**
- * Markdown to HTML, with GitHub's tables, strikethrough, task lists and autolinks, and ids on headings.
+ * Markdown to HTML, with GitHub's tables, strikethrough, task lists, autolinks, footnotes and alerts ({@code > [!NOTE]}),
+ * and ids on headings.
  *
  * <p>HTML in the Markdown is shown as text, not run, and links and images that aren't http, https, mailto or
  * relative are left without a target. Top-level blocks say which line of the Markdown they start at, in
@@ -44,7 +47,9 @@ public final class MarkdownRenderer {
           StrikethroughExtension.create(),
           TaskListItemsExtension.create(),
           AutolinkExtension.create(),
-          HeadingAnchorExtension.create());
+          HeadingAnchorExtension.create(),
+          FootnotesExtension.create(),
+          AlertsExtension.create());
 
   private final Parser parser =
       Parser.builder().extensions(EXTENSIONS).includeSourceSpans(IncludeSourceSpans.BLOCKS).build();
@@ -90,10 +95,14 @@ public final class MarkdownRenderer {
         .replace(">", "&gt;");
   }
 
+  /** Made for each rendering: the first tag of a node is its outermost. */
   private static final class Attributes implements AttributeProvider {
+    private @Nullable Node lined;
+
     @Override
     public void setAttributes(Node node, String tagName, Map<String, String> attributes) {
-      if (node.getParent() instanceof Document) {
+      if (node.getParent() instanceof Document && node != lined) {
+        lined = node;
         List<SourceSpan> spans = node.getSourceSpans();
         if (!spans.isEmpty()) {
           attributes.put(LINE_ATTRIBUTE, String.valueOf(spans.get(0).getLineIndex()));
