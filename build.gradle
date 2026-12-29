@@ -1,0 +1,68 @@
+plugins {
+    id 'java-library'
+    id 'org.openjfx.javafxplugin' version '0.1.0'
+    id "net.ltgt.errorprone" version "3.0.1"
+}
+
+group 'com.flower'
+version '0.1.0'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+javafx {
+    version = '21.0.2'
+    modules = ['javafx.controls', 'javafx.web']
+    // Users of the library get JavaFX with it
+    configuration = 'api'
+}
+
+def commonmark = '0.21.0'
+
+dependencies {
+    implementation "org.commonmark:commonmark:$commonmark"
+    implementation "org.commonmark:commonmark-ext-gfm-tables:$commonmark"
+    implementation "org.commonmark:commonmark-ext-gfm-strikethrough:$commonmark"
+    implementation "org.commonmark:commonmark-ext-task-list-items:$commonmark"
+    implementation "org.commonmark:commonmark-ext-autolink:$commonmark"
+    implementation "org.commonmark:commonmark-ext-heading-anchor:$commonmark"
+
+    // Error Prone 2.42 is the last that runs on Java 17
+    errorprone "com.google.errorprone:error_prone_core:2.42.0"
+    errorprone "com.uber.nullaway:nullaway:0.14.4"
+    compileOnly "com.google.code.findbugs:jsr305:3.0.2"
+
+    testImplementation 'org.junit.jupiter:junit-jupiter:6.1.3'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:6.1.3'
+}
+
+test {
+    useJUnitPlatform()
+}
+
+import net.ltgt.gradle.errorprone.CheckSeverity
+
+tasks.withType(JavaCompile) {
+    options.encoding = 'UTF-8'
+    options.compilerArgs << '-parameters'
+    // Error Prone needs it since 2.36; newer versions of its Gradle plugin add it themselves
+    options.compilerArgs << '-XDaddTypeAnnotationsToSymbol=true' << '--should-stop=ifError=FLOW'
+    // remove the if condition if you want to run NullAway on test code
+    if (!name.toLowerCase().contains("test")) {
+        options.errorprone {
+            check("NullAway", CheckSeverity.ERROR)
+            option("NullAway:AnnotatedPackages", "com.flower.markdownfx")
+        }
+    } else {
+        options.errorprone {
+            disable("NullAway")
+        }
+    }
+}

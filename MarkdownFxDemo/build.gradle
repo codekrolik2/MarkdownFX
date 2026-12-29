@@ -1,0 +1,48 @@
+plugins {
+    id 'java'
+    id 'application'
+    id 'org.openjfx.javafxplugin'
+    id "net.ltgt.errorprone"
+}
+
+group 'com.flower'
+version '0.1.0'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+application {
+    mainClass = 'com.flower.markdownfx.demo.DemoLauncher'
+}
+
+javafx {
+    version = '21.0.2'
+    modules = ['javafx.controls', 'javafx.fxml', 'javafx.web']
+}
+
+dependencies {
+    implementation project(':')
+
+    errorprone "com.google.errorprone:error_prone_core:2.42.0"
+    errorprone "com.uber.nullaway:nullaway:0.14.4"
+    compileOnly "com.google.code.findbugs:jsr305:3.0.2"
+}
+
+import net.ltgt.gradle.errorprone.CheckSeverity
+
+tasks.withType(JavaCompile) {
+    options.encoding = 'UTF-8'
+    options.compilerArgs << '-parameters'
+    options.compilerArgs << '-XDaddTypeAnnotationsToSymbol=true' << '--should-stop=ifError=FLOW'
+    options.errorprone {
+        check("NullAway", CheckSeverity.ERROR)
+        option("NullAway:AnnotatedPackages", "com.flower.markdownfx")
+    }
+}

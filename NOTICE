@@ -1,0 +1,11 @@
+MarkdownFx
+
+Contains code and resources adapted from the Markdown plugin of IntelliJ IDEA Community Edition
+(https://github.com/JetBrains/intellij-community, tag idea/193.7288.26, plugins/markdown),
+Copyright 2000-2019 JetBrains s.r.o., licensed under the Apache License 2.0 (see LICENSE):
+  - MarkdownView.java, from MarkdownJavaFxHtmlPanel.java, rewritten without IntelliJ
+  - processLinks.js, renamed and changed to call MarkdownFx's bridge
+  - default.css and darcula.css, unchanged
+
+default.css and darcula.css were adapted by JetBrains from github-markdown-css,
+Copyright (c) Sindre Sorhus, under the MIT License, which is in their headers.
