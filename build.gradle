@@ -47,6 +47,17 @@ dependencies {
 
 test {
     useJUnitPlatform()
+    // MarkdownViewIT must run when required: then it fails rather than skips, and the build checks nothing was skipped.
+    // Required as -Dmarkdownfx.requireFx=true|false says, and otherwise when there's a display.
+    def explicit = System.getProperty('markdownfx.requireFx')
+    def display = System.getenv('DISPLAY') || System.getenv('WAYLAND_DISPLAY') || !System.getProperty('os.name').toLowerCase().contains('linux')
+    def requireFx = explicit != null ? explicit.trim().equalsIgnoreCase('true') : display
+    systemProperty 'markdownfx.requireFx', requireFx ? 'true' : 'false'
+    afterSuite { suite, result ->
+        if (requireFx && suite.className == 'com.flower.markdownfx.MarkdownViewIT' && result.skippedTestCount > 0) {
+            throw new GradleException("MarkdownViewIT skipped ${result.skippedTestCount} tests, though it's required")
+        }
+    }
 }
 
 import net.ltgt.gradle.errorprone.CheckSeverity

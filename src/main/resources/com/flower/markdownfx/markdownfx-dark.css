@@ -37,3 +37,37 @@
 .footnote-ref a, .footnote-backref {
     text-decoration: none;
 }
+
+video, audio {
+    max-width: 100%;
+}
+
+.markdownfx-blocked {
+    color: #9198a1;
+    border: 1px dashed #3d444d;
+    border-radius: 3px;
+    padding: 0 0.3em;
+    font-style: italic;
+}
+
+div.markdownfx-diagram {
+    margin-bottom: 16px;
+}
+
+div.markdownfx-diagram.drawn {
+    text-align: center;
+}
+
+div.markdownfx-diagram svg {
+    max-width: 100%;
+    height: auto;
+}
+
+.markdownfx-error {
+    color: #f85149;
+    background-color: #3c1618;
+    border-left: 0.25em solid #f85149;
+    padding: 0.5em 1em;
+    margin-top: -8px;
+    font-size: 85%;
+}

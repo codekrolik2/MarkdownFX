@@ -1,10 +1,16 @@
 package com.flower.markdownfx;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Base64;
+import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class MarkdownRendererTest {
   private final MarkdownRenderer renderer = new MarkdownRenderer();
@@ -45,6 +51,50 @@ class MarkdownRendererTest {
   }
 
   @Test
+  void standaloneHtmlHasItsRelativeLinksResolved(@TempDir Path folder) {
+    String links = "[next](next.md) [query](next.md?part=2#intro) [up](../other/page.md#x) [top](#top)"
+        + " [abs](https://example.com/a?b=1) [js](javascript:alert(1)) [proto](//example.com/x) [note][^1]\n\n"
+        + "[^1]: A note.\n";
+    URI page = URI.create("http://localhost:8080/docs/start.md");
+
+    String html = renderer.toHtml(links, page);
+    assertTrue(html.contains("href=\"http://localhost:8080/docs/next.md\""), html);
+    assertTrue(html.contains("href=\"http://localhost:8080/docs/next.md?part=2#intro\""), html);
+    assertTrue(html.contains("href=\"http://localhost:8080/other/page.md#x\""), html);
+    assertTrue(html.contains("href=\"#top\""), html);
+    assertTrue(html.contains("href=\"https://example.com/a?b=1\""), html);
+    assertTrue(html.contains("href=\"//example.com/x\""), "not given the base's host: " + html);
+    // Sanitized first: what's dropped isn't brought back by resolving
+    assertFalse(html.contains("javascript:"), html);
+    assertFalse(html.contains("localhost:8080/docs/javascript"), html);
+    assertTrue(html.contains("href=\"#fn-1\""), "footnotes stay in the page: " + html);
+    assertTrue(renderer.toPage(links, page, Theme.LIGHT).contains("href=\"http://localhost:8080/docs/next.md\""));
+
+    String local = renderer.toHtml("[next](sub/next%20one.md?q=1#h) [top](#top)", folder.toUri());
+    assertTrue(local.contains("href=\"" + folder.toUri() + "sub/next%20one.md?q=1#h\""), local);
+    assertTrue(local.contains("href=\"#top\""), local);
+
+    // Only a query: the same document. Spaces encoded, and what's encoded already not again
+    String edges = renderer.toHtml("[q](?part=2#intro) [sp](<Next Page.md>) [enc](Next%20Page.md#a%20b) [pct](100%25.md)",
+        URI.create("http://localhost:8080/docs/start.md?old=1"));
+    assertTrue(edges.contains("href=\"http://localhost:8080/docs/start.md?part=2#intro\""), edges);
+    assertTrue(edges.contains("href=\"http://localhost:8080/docs/Next%20Page.md\""), edges);
+    assertTrue(edges.contains("href=\"http://localhost:8080/docs/Next%20Page.md#a%20b\""), edges);
+    assertTrue(edges.contains("href=\"http://localhost:8080/docs/100%25.md\""), edges);
+    assertFalse(edges.contains("%2520"), edges);
+    String folderEdges = renderer.toHtml("[q](?q=1) [sp](<a b.md>)", folder.toUri());
+    assertTrue(folderEdges.contains("href=\"" + folder.toUri() + "?q=1\""), folderEdges);
+    assertTrue(folderEdges.contains("href=\"" + folder.toUri() + "a%20b.md\""), folderEdges);
+
+    // Without a base, and in the view, links stay as written: there Java resolves them on a click
+    assertTrue(renderer.toHtml(links).contains("href=\"next.md\""));
+    assertTrue(renderer.toHtml(links, URI.create("https://example.com/docs/")).contains("href=\"next.md\""));
+    String live = renderer.render(links, page, false).html();
+    assertTrue(live.contains("href=\"next.md\""), live);
+    assertTrue(live.contains("href=\"next.md?part=2#intro\""), live);
+  }
+
+  @Test
   void hasGitHubsTablesStrikethroughTasksAndAutolinks() {
     String html =
         renderer.toHtml(
@@ -57,22 +107,142 @@ class MarkdownRendererTest {
   }
 
   @Test
-  void aPageHasItsThemeItsBaseAndAPolicy() {
-    String page = renderer.toPage("![logo](img/logo.png)\n", URI.create("file:///home/me/docs/"), Theme.DARK);
+  void aPageHasItsThemeAndPolicyAndNoBase() {
+    String page = renderer.toPage("# Hi\n", null, Theme.DARK);
     assertTrue(page.startsWith("<!DOCTYPE html>"), page);
-    assertTrue(page.contains("<base href=\"file:///home/me/docs/\">"), page);
     assertTrue(page.contains("content=\"" + MarkdownRenderer.CONTENT_SECURITY_POLICY + "\""), page);
     assertTrue(page.contains(Theme.DARK.css()), "the dark style sheet");
     assertFalse(page.contains(Theme.LIGHT.css()), "not the light one");
     assertTrue(page.contains("<body class=\"markdown-body\">"), page);
-    assertTrue(page.contains("src=\"img/logo.png\""), page);
+    assertFalse(page.contains("<base"), page);
   }
 
   @Test
-  void aBaseCantBreakOutOfItsAttribute() {
-    String page = renderer.toPage("", URI.create("file:///tmp/a%22b/"), Theme.LIGHT);
-    assertTrue(page.contains("<base href=\"file:///tmp/a%22b/\">"), page);
-    assertTrue(MarkdownRenderer.escape("\"><script>").equals("&quot;&gt;&lt;script&gt;"));
+  void thePolicyLetsInOnlyLocalImagesAndMediaAndNoScript() {
+    String policy = MarkdownRenderer.CONTENT_SECURITY_POLICY;
+    assertTrue(policy.startsWith("default-src 'none'; "), policy);
+    assertTrue(policy.contains("base-uri 'none'") && policy.contains("form-action 'none'"), policy);
+    for (String never : List.of("script-src", "connect-src", "frame-src", "object-src", "unsafe-eval", "img-src file:",
+        "img-src data: file:")) {
+      assertFalse(policy.contains(never), never + " in " + policy);
+    }
+    for (String part : policy.split(";", -1)) {
+      for (String source : part.strip().split(" ", -1)) {
+        // No whole scheme, and no wildcard host
+        assertFalse(List.of("http:", "https:", "*", "ftp:", "jar:", "blob:", "filesystem:").contains(source), source);
+        if (source.contains("://")) {
+          assertTrue(source.matches("https?://(localhost|127\\.0\\.0\\.1):\\*"), source);
+        }
+      }
+    }
+  }
+
+  private static String[] sneaky() {
+    return new String[] {
+      "https://example.com/pixel.png",
+      "HTTP://EXAMPLE.COM/pixel.png",
+      "//example.com/pixel.png",
+      "\\\\example.com\\pixel.png",
+      "/\\example.com/pixel.png",
+      "file://example.com/pixel.png",
+      "file:////example.com/share/pixel.png",
+      "http://localhost@example.com/pixel.png",
+      "http://user@localhost/pixel.png",
+      "http://localhost.example.com/pixel.png",
+      "http://127.0.0.1.nip.io/pixel.png",
+      "http://localhost./pixel.png",
+      "http://[::1]/pixel.png",
+      "http://0.0.0.0/pixel.png",
+      "ftp://localhost/pixel.png",
+      "jar:file:///tmp/a.jar!/pixel.png",
+      "javascript:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "data:image/svg+xml",
+    };
+  }
+
+  @Test
+  void imagesFromAnywhereButHereAreNotLoaded(@TempDir Path folder) {
+    for (String address : sneaky()) {
+      for (URI base : new URI[] {null, folder.toUri(), URI.create("http://localhost:8080/docs/readme.md")}) {
+        if (address.equals("data:image/svg+xml")) {
+          continue;
+        }
+        String html = renderer.toHtml("![pixel](<" + address + ">)\n", base);
+        String where = address + " from " + base + ": " + html;
+        assertFalse(html.contains("<img"), where);
+        assertFalse(html.contains("<video") || html.contains("<audio"), where);
+        assertFalse(html.contains("example.com/pixel") && html.contains("src="), where);
+      }
+    }
+  }
+
+  @Test
+  void anImageNotLoadedShowsItsText() {
+    String html = renderer.toHtml("![a pixel](https://example.com/pixel.png)\n");
+    assertTrue(html.contains("<span class=\"markdownfx-blocked\""), html);
+    assertTrue(html.contains("a pixel (not loaded)"), html);
+    assertFalse(html.contains("<img"), html);
+  }
+
+  @Test
+  void localImagesArePutInThePage(@TempDir Path folder) throws Exception {
+    Files.createDirectories(folder.resolve("img"));
+    Files.write(folder.resolve("img/logo.png"), new byte[] {1, 2, 3});
+    String expected = "data:image/png;base64," + Base64.getEncoder().encodeToString(new byte[] {1, 2, 3});
+    String html = renderer.toHtml("![logo](img/logo.png)\n", folder.toUri());
+    assertTrue(html.contains("src=\"" + expected + "\""), html);
+    assertFalse(html.contains("file:"), html);
+
+    MarkdownRenderer.Rendered keyed = renderer.render("![logo](img/logo.png) ![again](img/logo.png)\n", folder.toUri(), false);
+    assertFalse(keyed.html().contains("data:"), keyed.html());
+    assertTrue(keyed.html().contains("data-local=\""), keyed.html());
+    assertEquals(1, keyed.images().size(), keyed.images().toString());
+    assertEquals(expected, keyed.images().values().iterator().next());
+
+    // Not without a base, nor files that aren't images, nor missing ones
+    assertFalse(renderer.toHtml("![logo](img/logo.png)\n").contains("<img"));
+    Files.writeString(folder.resolve("notes.txt"), "secret");
+    assertFalse(renderer.toHtml("![notes](notes.txt)\n", folder.toUri()).contains("<img"));
+    assertFalse(renderer.toHtml("![gone](gone.png)\n", folder.toUri()).contains("<img"));
+  }
+
+  @Test
+  void localhostImagesComeFromThere() {
+    String html = renderer.toHtml("![a](http://localhost:8080/a.png) ![b](https://127.0.0.1/b.png)\n");
+    assertTrue(html.contains("src=\"http://localhost:8080/a.png\""), html);
+    assertTrue(html.contains("src=\"https://127.0.0.1/b.png\""), html);
+    String relative = renderer.toHtml("![c](img/c.png)\n", URI.create("http://127.0.0.1:9000/docs/readme.md"));
+    assertTrue(relative.contains("src=\"http://127.0.0.1:9000/docs/img/c.png\""), relative);
+  }
+
+  @Test
+  void mediaBecomePlayers(@TempDir Path folder) {
+    String html = renderer.toHtml("![clip](clip.mp4) ![song](song.mp3) ![web](web.webm)\n", folder.toUri());
+    String at = folder.toUri().getRawPath();
+    assertTrue(html.contains("<video controls=\"\" preload=\"metadata\" src=\"file://" + at + "clip.mp4\">clip</video>"), html);
+    assertTrue(html.contains("<audio controls=\"\" preload=\"metadata\" src=\"file://" + at + "song.mp3\">song</audio>"), html);
+    assertTrue(html.contains("<a href=\"file://" + at + "web.webm\">web (can't be played here)</a>"), html);
+    assertFalse(renderer.toHtml("![clip](https://example.com/clip.mp4)\n").contains("<video"));
+    assertTrue(renderer.toHtml("![clip](http://localhost:8080/clip.mp4)\n").contains("src=\"http://localhost:8080/clip.mp4\""));
+  }
+
+  @Test
+  void mermaidFencesAreDiagramsOnlyWhenAskedFor() {
+    String markdown = "```mermaid\ngraph TD\n  A-->B\n```\n\n```java\nint a;\n```\n";
+    MarkdownRenderer.Rendered drawn = new MarkdownRenderer(true).render(markdown, null, false);
+    assertTrue(drawn.hasMermaid());
+    assertTrue(drawn.html().contains(
+        "<div class=\"markdownfx-diagram\" data-line=\"0\"><pre class=\"markdownfx-diagram-source\">graph TD\n  A--&gt;B\n</pre></div>"),
+        drawn.html());
+    assertTrue(drawn.html().contains("<pre data-line=\"5\"><code class=\"language-java\">int a;\n</code></pre>"), drawn.html());
+
+    MarkdownRenderer.Rendered plain = renderer.render(markdown, null, false);
+    assertFalse(plain.hasMermaid());
+    assertTrue(plain.html().contains("<code class=\"language-mermaid\">"), plain.html());
+    assertFalse(plain.html().contains("markdownfx-diagram"), plain.html());
+    // Never the class Mermaid draws into by itself
+    assertFalse(drawn.html().contains("class=\"mermaid\""), drawn.html());
   }
 
   @Test

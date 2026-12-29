@@ -14,23 +14,15 @@ public enum Theme {
   LIGHT("default.css", "markdownfx-light.css"),
   DARK("darcula.css", "markdownfx-dark.css");
 
-  private final String file;
-  private final String more;
-  private volatile String css = "";
+  private final String css;
 
   Theme(String file, String more) {
-    this.file = file;
-    this.more = more;
+    this.css = read(file) + "\n" + read(more);
   }
 
   /** The style sheet, read once. */
   public String css() {
-    String read = css;
-    if (read.isEmpty()) {
-      read = read(file) + "\n" + read(more);
-      css = read;
-    }
-    return read;
+    return css;
   }
 
   static String read(String name) {

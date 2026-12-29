@@ -9,6 +9,8 @@ A JavaFX view of **Markdown**, styled as GitHub shows it. Type on the left; the 
 - [Tables](#tables)
 - [Code](#code)
 - [Alerts and footnotes](#alerts-and-footnotes)
+- [Diagrams](#diagrams)
+- [Local only](#local-only)
 
 ## Text
 
@@ -54,6 +56,33 @@ view.setOnLinkClicked(uri -> getHostServices().showDocument(uri.toString()));
 > HTML in the Markdown is shown as text.
 
 [^parser]: https://github.com/commonmark/commonmark-java
+
+## Diagrams
+
+```mermaid
+flowchart LR
+  A[Markdown] --> B{commonmark}
+  B -->|HTML| C[WebView]
+  B -->|mermaid fence| D((Mermaid))
+  D -->|SVG| C
+```
+
+```mermaid
+sequenceDiagram
+  Editor->>View: markdown
+  View->>Mermaid: render, after typing pauses
+  Mermaid-->>View: svg, cached
+```
+
+Untick **Diagrams** to see their source.
+
+## Local only
+
+Images come from local files and localhost, and from nowhere else:
+
+![A remote image](https://example.com/pixel.png)
+
+Open a file to see its images, or a Markdown page on localhost with **Open URL**.
 
 ---
 
