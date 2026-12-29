@@ -1,8 +1,6 @@
 # Local only: how MarkdownFx stays safe
 
-MarkdownFx shows Markdown that can come from anywhere: a file someone sent you, a page on a local server. This file is the exact technique that keeps that safe.
-
-MarkdownFx limits what Java reads and what WebView can load. The five layers below describe how those checks work together.
+MarkdownFx limits what Java reads and what WebView can load when previewing Markdown. The five layers below describe how those checks work together.
 
 The preview uses WebView for rendering. Its content security policy permits embedded images and fonts, inline styles and no media. Java supplies the HTML and runs the bundled scripts. The JavaFX player runs outside WebView.
 
@@ -18,12 +16,11 @@ What follows is the design. [What's verified](#whats-verified-and-whats-assumed)
 
 ## The rule
 
-1. **Local connections only.** MarkdownFx restricts its HTTP requests to loopback addresses. A local server may itself retrieve content from elsewhere.
-2. **Local files and localhost only.** It reads `file:` addresses, and `http` or `https` on loopback addresses. Java does that reading, never WebView.
-3. **From those, only Markdown, images and media.** Never JavaScript, CSS, fonts, HTML, frames, objects or anything else that's interpreted or run.
-4. **The only scripts are in the jar.** They're pinned, checked, and given to WebKit by MarkdownFx itself. The page loads none.
-
-What it guards against: Markdown written to make the view fetch something from the network, run script, navigate away, or reach into Java.
+1. **WebView has no network or filesystem access for loading page resources.** It receives generated HTML, embedded images and fonts, inline styles and bundled scripts. Its content security policy prohibits HTTP, HTTPS, file and media sources.
+2. **Java controls resource loading.** MarkdownFX reads documents and images from permitted local files and loopback HTTP or HTTPS addresses. Redirects and proxies are disabled. A local server may itself retrieve content from elsewhere.
+3. **Media plays outside WebView.** JavaFX MediaPlayer opens permitted local files directly and streams localhost media through MarkdownFX's private loopback relay.
+4. **Documents cannot supply executable scripts.** Raw HTML is escaped. The preview runs only JavaScript bundled with MarkdownFX, including the pinned Mermaid distribution.
+5. **Links require explicit action.** In-page links navigate within the document. Other supported links are passed to the host application, which decides whether to open them.
 
 ## How the preview handles images and media
 
