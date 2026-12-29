@@ -38,8 +38,21 @@
     text-decoration: none;
 }
 
-video, audio {
-    max-width: 100%;
+.markdownfx-media[role="button"] {
+    color: #0969da;
+    background: #f6f8fa;
+    border: 1px solid #d1d9e0;
+    border-radius: 3px;
+    padding: 0 0.4em;
+    cursor: pointer;
+}
+
+.markdownfx-media[role="button"]:focus {
+    outline: 2px solid #0969da;
+}
+
+.markdownfx-media.markdownfx-playing {
+    font-weight: 600;
 }
 
 .markdownfx-blocked {

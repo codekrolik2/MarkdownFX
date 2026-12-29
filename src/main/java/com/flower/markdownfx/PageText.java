@@ -28,6 +28,21 @@ final class PageText {
     return base == null ? null : LocalAddresses.resolveLink(message.substring(OPEN.length()).strip(), base);
   }
 
+  /** What a media placeholder says through {@code alert()}: its place in the view's list. */
+  static final String PLAY = "markdownfx:play:";
+
+  /** The place in the list a message from the page asks to play, or -1 if it isn't such a message. */
+  static int mediaIndex(@Nullable String message) {
+    if (message == null || !message.startsWith(PLAY)) {
+      return -1;
+    }
+    String index = message.substring(PLAY.length());
+    if (!index.matches("[0-9]{1,6}")) {
+      return -1;
+    }
+    return Integer.parseInt(index);
+  }
+
   /** {@code text} as a JavaScript string. */
   static String js(String text) {
     StringBuilder quoted = new StringBuilder(text.length() + 16).append('"');

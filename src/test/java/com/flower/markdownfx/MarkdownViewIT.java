@@ -1,5 +1,13 @@
 package com.flower.markdownfx;
 
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+
+import static org.junit.jupiter.api.Assertions.assertSame;
+
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+
+import java.util.Objects;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -40,6 +48,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
@@ -49,7 +58,7 @@ import org.junit.jupiter.api.io.TempDir;
  * <p>Every wait is for a condition, with a timeout.
  */
 class MarkdownViewIT {
-  private static final Duration WAIT = Duration.ofSeconds(30);
+  static final Duration WAIT = Duration.ofSeconds(30);
 
   private Stage stage;
   private MarkdownView view;
@@ -89,16 +98,18 @@ class MarkdownViewIT {
 
   @AfterEach
   void close() throws Exception {
-    servers.forEach(server -> server.stop(0));
     onFx(() -> {
+      // Nothing left playing for the next test
+      view.dispose();
       stage.close();
       return null;
     });
+    servers.forEach(server -> server.stop(0));
   }
 
   // ------------------------------------------------------------------------------------------------------- helpers
 
-  private static <T> T onFx(Callable<T> work) throws Exception {
+  static <T> T onFx(Callable<T> work) throws Exception {
     FutureTask<T> task = new FutureTask<>(work);
     Platform.runLater(task);
     try {
@@ -112,7 +123,7 @@ class MarkdownViewIT {
   }
 
   /** Checks {@code condition} on the JavaFX thread until it holds, or fails after {@link #WAIT}. */
-  private static void waitUntil(String what, Callable<Boolean> condition) throws Exception {
+  static void waitUntil(String what, Callable<Boolean> condition) throws Exception {
     long end = System.nanoTime() + WAIT.toNanos();
     while (System.nanoTime() < end) {
       if (Boolean.TRUE.equals(onFx(condition))) {
@@ -1422,5 +1433,570 @@ class MarkdownViewIT {
     assertTrue(gone.await(WAIT.toSeconds(), TimeUnit.SECONDS), "the transfer goes on after dispose");
     waitUntil("the cancel told", () -> events.stream().anyMatch(e -> e.phase() == ResourceEvent.Phase.CANCELLED));
     assertTrue(onFx(() -> view.read(URI.create("file:///nothing.md"))).isCancelled(), "read after dispose");
+  }
+
+  @Test
+  void disposingWhileThePageNavigatesStillLetsGoOfEverything(@TempDir Path folder) throws Exception {
+    Files.write(folder.resolve("tone.wav"), tone(30));
+    setDocument(folder.toUri(), "# Here\n\n![Tone](tone.wav)\n");
+    MediaSession session = playAndWait(0);
+    CountDownLatch sending = new CountDownLatch(1);
+    CountDownLatch gone = new CountDownLatch(1);
+    HttpServer server = server("127.0.0.1");
+    trickleMarkdown(server, "/slow.md", sending, gone);
+    server.start();
+    List<ResourceEvent> events = observe();
+    CompletableFuture<LocalSource.Loaded> read =
+        onFx(() -> view.read(URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/slow.md")));
+    assertTrue(sending.await(WAIT.toSeconds(), TimeUnit.SECONDS));
+    // Between documents: navigating away, and the page's runtime already gone, as when the page unloads
+    onFx(() -> {
+      view.engineForTest().executeScript("window.location.href = 'about:blank#away'; window.__markdownfx = undefined;");
+      view.dispose();
+      return null;
+    });
+    assertTrue(onFx(view::isDisposed));
+    assertTrue(session.isOver());
+    assertNull(onFx(session::player));
+    assertTrue(read.isCancelled(), "a read survived the dispose");
+    assertTrue(gone.await(WAIT.toSeconds(), TimeUnit.SECONDS), "the transfer goes on after dispose");
+    waitUntil("the end told", () -> events.stream().anyMatch(e -> e.id() == session.playback
+        && e.phase() == ResourceEvent.Phase.PLAYBACK_ENDED && "the view was disposed".equals(e.reason())));
+  }
+
+  // ------------------------------------------------------------------------------------------------- the player
+
+  /** {@code seconds} of a quiet 440 Hz tone, at 8 kHz, as a WAV file. */
+  static byte[] tone(int seconds) {
+    int rate = 8000;
+    int samples = rate * seconds;
+    java.nio.ByteBuffer wav = java.nio.ByteBuffer.allocate(44 + samples * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    wav.put("RIFF".getBytes(StandardCharsets.US_ASCII)).putInt(36 + samples * 2).put("WAVE".getBytes(StandardCharsets.US_ASCII));
+    wav.put("fmt ".getBytes(StandardCharsets.US_ASCII)).putInt(16).putShort((short) 1).putShort((short) 1).putInt(rate)
+        .putInt(rate * 2).putShort((short) 2).putShort((short) 16);
+    wav.put("data".getBytes(StandardCharsets.US_ASCII)).putInt(samples * 2);
+    for (int i = 0; i < samples; i++) {
+      wav.putShort((short) (Math.sin(2 * Math.PI * 440 * i / rate) * 300));
+    }
+    return wav.array();
+  }
+
+  /** What a served WAV saw: the Range of each request, its User-Agent, bytes sent, and answers still being sent. */
+  private static final class Served {
+    final List<String> ranges = new CopyOnWriteArrayList<>();
+    final List<String> agents = new CopyOnWriteArrayList<>();
+    final java.util.concurrent.atomic.AtomicLong sent = new java.util.concurrent.atomic.AtomicLong();
+    final AtomicInteger open = new AtomicInteger();
+  }
+
+  /** Serves ten minutes of silence, 44.1 kHz stereo (176,400 bytes a second), made up as it's read, with ranges. */
+  private Served serveSilence(HttpServer server, String path, String type) {
+    Served served = new Served();
+    long data = 600L * 176_400;
+    long total = 44 + data;
+    java.nio.ByteBuffer header = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    header.put("RIFF".getBytes(StandardCharsets.US_ASCII)).putInt((int) (36 + data)).put("WAVE".getBytes(StandardCharsets.US_ASCII));
+    header.put("fmt ".getBytes(StandardCharsets.US_ASCII)).putInt(16).putShort((short) 1).putShort((short) 2).putInt(44_100)
+        .putInt(176_400).putShort((short) 4).putShort((short) 16);
+    header.put("data".getBytes(StandardCharsets.US_ASCII)).putInt((int) data);
+    byte[] head = header.array();
+    server.createContext(path, exchange -> {
+      String range = exchange.getRequestHeaders().getFirst("Range");
+      served.ranges.add(range == null ? "" : range);
+      served.agents.add(String.valueOf(exchange.getRequestHeaders().getFirst("User-Agent")));
+      long from = 0;
+      if (range != null && range.matches("bytes=\\d+-\\d*")) {
+        from = Long.parseLong(range.substring(6, range.indexOf('-')));
+      }
+      exchange.getResponseHeaders().set("Content-Type", type);
+      exchange.getResponseHeaders().set("Accept-Ranges", "bytes");
+      if (range != null) {
+        exchange.getResponseHeaders().set("Content-Range", "bytes " + from + "-" + (total - 1) + "/" + total);
+      }
+      int status = range == null ? 200 : 206;
+      if (exchange.getRequestMethod().equals("HEAD")) {
+        exchange.getResponseHeaders().set("Content-Length", String.valueOf(total - from));
+        exchange.sendResponseHeaders(status, -1);
+        exchange.close();
+        return;
+      }
+      served.open.incrementAndGet();
+      exchange.sendResponseHeaders(status, total - from);
+      try (var out = exchange.getResponseBody()) {
+        byte[] chunk = new byte[64 * 1024];
+        for (long at = from; at < total; ) {
+          int n = (int) Math.min(chunk.length, total - at);
+          java.util.Arrays.fill(chunk, (byte) 0);
+          if (at < 44) {
+            System.arraycopy(head, (int) at, chunk, 0, (int) Math.min(44 - at, n));
+          }
+          out.write(chunk, 0, n);
+          at += n;
+          served.sent.addAndGet(n);
+        }
+      } catch (java.io.IOException e) {
+        // The relay let go
+      } finally {
+        served.open.decrementAndGet();
+        exchange.close();
+      }
+    });
+    return served;
+  }
+
+  /**
+   * Where the process's open files can be listed, and JavaFX's temporary media file recognised by its name: Linux. The
+   * checks that need it run there; playback itself is checked everywhere.
+   */
+  private static final boolean LINUX = OS.LINUX.isCurrentOs();
+
+  /** Linux only: waits until the process has, or hasn't, JavaFX's temporary media file open. Elsewhere nothing. */
+  private void waitForTempFile(String what, boolean open) throws Exception {
+    if (LINUX) {
+      waitUntil(what, () -> (tempFiles() > 0) == open);
+    }
+  }
+
+  /** Linux only: JavaFX's hidden temporary media files this process has open. */
+  private static long tempFiles() throws java.io.IOException {
+    try (var fds = Files.list(Path.of("/proc/self/fd"))) {
+      return fds.filter(fd -> {
+        try {
+          return Files.readSymbolicLink(fd).toString().contains("jfxmpb");
+        } catch (java.io.IOException | UnsupportedOperationException e) {
+          return false;
+        }
+      }).map(fd -> {
+        try {
+          return Files.readSymbolicLink(fd).toString().replace(" (deleted)", "");
+        } catch (java.io.IOException e) {
+          return "";
+        }
+      }).distinct().count();
+    }
+  }
+
+  private MediaSession session() throws Exception {
+    MediaSession session = onFx(() -> view.mediaForTest());
+    assertNotNull(session, "nothing played");
+    return session;
+  }
+
+  private MediaSession.State state() throws Exception {
+    return onFx(() -> {
+      MediaSession session = view.mediaForTest();
+      return session == null ? null : session.stateProperty().get();
+    });
+  }
+
+  private double time() throws Exception {
+    return onFx(() -> Objects.requireNonNull(view.mediaForTest()).timeProperty().get());
+  }
+
+  /** On the JavaFX thread only, as in a {@link #waitUntil} condition: what state() says. */
+  private MediaSession.State stateNow() {
+    MediaSession session = view.mediaForTest();
+    return session == null ? null : session.stateProperty().get();
+  }
+
+  /** On the JavaFX thread only, as in a {@link #waitUntil} condition: what time() says. */
+  private double timeNow() {
+    return Objects.requireNonNull(view.mediaForTest()).timeProperty().get();
+  }
+
+  private void click(int index) throws Exception {
+    js("document.querySelector('[data-media=\"" + index + "\"]').click()");
+  }
+
+  /** Plays the {@code index}th placeholder and waits until the clock runs. */
+  private MediaSession playAndWait(int index) throws Exception {
+    click(index);
+    waitUntil("playing", () -> view.mediaForTest() != null
+        && view.mediaForTest().stateProperty().get() == MediaSession.State.PLAYING
+        && view.mediaForTest().timeProperty().get() > 0.3);
+    return session();
+  }
+
+  private void setDocument(URI base, String markdown) throws Exception {
+    onFx(() -> {
+      view.batch(() -> {
+        view.setBaseUri(base);
+        view.setMarkdown(markdown);
+      });
+      return null;
+    });
+    waitUntil("the placeholders", () -> !markdown.contains("![") || ((Number) view.script(
+        "document.querySelectorAll('.markdownfx-media, .markdownfx-blocked').length")).intValue() > 0);
+  }
+
+  @Test
+  void aPlaceholderPlaysOutsideThePageAndTheClockRuns(@TempDir Path folder) throws Exception {
+    Files.write(folder.resolve("tone.wav"), tone(30));
+    List<ResourceEvent> events = observe();
+    setDocument(folder.toUri(), "# Talk\n\n![Opening](tone.wav)\n");
+    MediaSession session = playAndWait(0);
+    double first = time();
+    waitUntil("the clock runs", () -> view.mediaForTest().timeProperty().get() > first + 0.5);
+    assertEquals(0, ((Number) js("document.querySelectorAll('audio, video, source, [src]').length")).intValue());
+    assertEquals("true", js("document.querySelector('[data-media=\"0\"]').getAttribute('aria-pressed')"));
+    assertTrue(onFx(() -> view.mediaPaneForTest().isVisible()));
+    assertEquals("Opening", session.item().title());
+    onFx(() -> {
+      view.mediaPaneForTest().closeButton().fire();
+      return null;
+    });
+    assertTrue(session.isOver());
+    assertNull(onFx(session::player));
+    assertFalse(onFx(() -> view.mediaPaneForTest().isVisible()));
+    waitUntil("the end told", () -> events.stream().anyMatch(e -> e.phase() == ResourceEvent.Phase.PLAYBACK_ENDED));
+    List<ResourceEvent> playback = events.stream().filter(e -> e.id() == session.playback).toList();
+    assertEquals(List.of(ResourceEvent.Phase.PLAYBACK_STARTED, ResourceEvent.Phase.PLAYBACK_ENDED),
+        playback.stream().map(ResourceEvent::phase).toList());
+    assertEquals("stopped", playback.get(1).reason());
+    assertTrue(playback.stream().allMatch(e -> e.playback() == session.playback && e.kind() == ResourceEvent.Kind.MEDIA
+        && e.source() == ResourceEvent.Source.FILE && "tone.wav".equals(e.written())));
+    assertEquals("false", js("document.querySelector('[data-media=\"0\"]').getAttribute('aria-pressed')"));
+  }
+
+  @Test
+  void enterOrSpaceOnAPlaceholderPlaysIt(@TempDir Path folder) throws Exception {
+    Files.write(folder.resolve("a.wav"), tone(10));
+    Files.write(folder.resolve("b.wav"), tone(10));
+    setDocument(folder.toUri(), "![First](a.wav) ![Second](b.wav)\n");
+    js("(function () { var e = document.createEvent('Event'); e.initEvent('keydown', true, true); e.keyCode = 13;"
+        + " document.querySelector('[data-media=\"1\"]').dispatchEvent(e); })()");
+    waitUntil("the second playing", () -> view.mediaForTest() != null
+        && view.mediaForTest().item().title().equals("Second"));
+    js("(function () { var e = document.createEvent('Event'); e.initEvent('keydown', true, true); e.keyCode = 32;"
+        + " document.querySelector('[data-media=\"0\"]').dispatchEvent(e); })()");
+    waitUntil("the first playing", () -> view.mediaForTest().item().title().equals("First"));
+    // A placeholder can be reached with the keyboard
+    assertEquals("0", js("document.querySelector('[data-media=\"0\"]').getAttribute('tabindex')"));
+  }
+
+  @Test
+  void aPlayButtonInsideALinkPlaysAndTheLinkIsntFollowed(@TempDir Path folder) throws Exception {
+    Files.write(folder.resolve("clip.wav"), tone(10));
+    List<URI> clicked = new CopyOnWriteArrayList<>();
+    onFx(() -> {
+      view.setOnLinkClicked(clicked::add);
+      return null;
+    });
+    setDocument(folder.toUri(), "[![Teaser](clip.wav) and more](https://example.com/)\n");
+    assertEquals(true, js("!!document.querySelector('a [data-media=\"0\"]')"), "the play button is inside the link");
+    // A real click, from WebKit's own mouse handling, as a user's would be
+    js("document.querySelector('[data-media=\"0\"]').dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}))");
+    waitUntil("playing", () -> view.mediaForTest() != null && view.mediaForTest().item().title().equals("Teaser"));
+    // The rest of the link is still a link
+    js("var a = document.querySelector('a');"
+        + " var e = new MouseEvent('click', {bubbles: true, cancelable: true}); a.dispatchEvent(e)");
+    waitUntil("the link", () -> clicked.size() == 1);
+    assertEquals(List.of(URI.create("https://example.com/")), clicked, "only the click on the link's text opened it");
+  }
+
+  @Test
+  void localhostMediaPlaysThroughTheRelayAndTheSeekAsksForARange() throws Exception {
+    HttpServer server = server("127.0.0.1");
+    Served served = serveSilence(server, "/talk.wav", "audio/wav");
+    server.start();
+    List<ResourceEvent> events = observe();
+    URI docs = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/docs/");
+    setDocument(docs, "![Talk](../talk.wav)\n");
+    MediaSession session = playAndWait(0);
+    MediaRelay.Ticket ticket = onFx(session::ticket);
+    assertNotNull(ticket);
+    String page = String.valueOf(js("document.documentElement.outerHTML"));
+    String relay = ticket.address().toString();
+    for (String address : List.of(String.valueOf(server.getAddress().getPort()), String.valueOf(ticket.address().getPort()),
+        relay.substring(relay.indexOf('/', 8) + 1, relay.lastIndexOf('/')), "talk.wav")) {
+      assertFalse(page.contains(address), address + " is in the page");
+    }
+    // Every request came from Java, through the relay
+    assertFalse(served.agents.isEmpty());
+    assertTrue(served.agents.stream().allMatch(agent -> agent.startsWith("Java-http-client")), served.agents.toString());
+
+    int before = served.ranges.size();
+    onFx(() -> {
+      session.seek(300);
+      return null;
+    });
+    waitUntil("a range asked for", () -> served.ranges.stream().skip(before).anyMatch(r -> r.matches("bytes=[1-9]\\d*-.*")));
+    waitUntil("playing from there", () -> view.mediaForTest().timeProperty().get() > 300);
+
+    List<ResourceEvent> transfers = events.stream().filter(e -> e.id() != session.playback).toList();
+    assertFalse(transfers.isEmpty());
+    assertTrue(transfers.stream().allMatch(e -> e.playback() == session.playback && e.kind() == ResourceEvent.Kind.MEDIA
+        && e.source() == ResourceEvent.Source.LOCALHOST && "../talk.wav".equals(e.written())), transfers.toString());
+    assertTrue(events.stream().anyMatch(e -> e.phase() == ResourceEvent.Phase.PLAYBACK_STARTED && e.id() == session.playback));
+  }
+
+  @Test
+  void pausedDeliveryHoldsAndResumesAfterMoreThanTheStallTimeout() throws Exception {
+    HttpServer server = server("127.0.0.1");
+    Served served = serveSilence(server, "/talk.wav", "audio/wav");
+    server.start();
+    List<ResourceEvent> events = observe();
+    onFx(() -> {
+      view.setMediaTimingForTest(
+          new MediaPacing.Settings(8L << 20, 8L << 20, 180, 120, 1.25, 2L << 20, true), Duration.ofSeconds(1));
+      return null;
+    });
+    setDocument(URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/"), "![Talk](talk.wav)\n");
+    MediaSession session = playAndWait(0);
+    onFx(() -> {
+      session.pause();
+      return null;
+    });
+    waitUntil("paused", () -> stateNow() == MediaSession.State.PAUSED);
+    // Wait for the lead to fill, then nothing more is sent, for longer than the stall timeout
+    long settled = served.sent.get();
+    for (int i = 0; i < 100; i++) {
+      Thread.sleep(200);
+      long now = served.sent.get();
+      if (now == settled) {
+        break;
+      }
+      settled = now;
+    }
+    Thread.sleep(3000);
+    long held = served.sent.get() - settled;
+    assertTrue(held < 512 * 1024, "sent " + held + " bytes while paused");
+    assertTrue(events.stream().noneMatch(e -> e.phase() == ResourceEvent.Phase.FAILED), events.toString());
+    double at = time();
+    onFx(() -> {
+      session.play();
+      return null;
+    });
+    waitUntil("playing on", () -> stateNow() == MediaSession.State.PLAYING && timeNow() > at + 1);
+  }
+
+  @Test
+  void aLongPauseLetsGoOfEverythingAndPlayResumesWhereItWas() throws Exception {
+    HttpServer server = server("127.0.0.1");
+    Served served = serveSilence(server, "/talk.wav", "audio/wav");
+    server.start();
+    List<ResourceEvent> events = observe();
+    onFx(() -> {
+      view.setReleaseAfterPause(javafx.util.Duration.seconds(1));
+      return null;
+    });
+    setDocument(URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/"), "![Talk](talk.wav)\n");
+    MediaSession session = playAndWait(0);
+    waitForTempFile("a temporary file", true);
+    waitUntil("a second played", () -> timeNow() > 1.5);
+    onFx(() -> {
+      session.pause();
+      return null;
+    });
+    waitUntil("let go of", session::isReleased);
+    double saved = time();
+    assertNull(onFx(session::player));
+    waitUntil("no transfer", () -> Objects.requireNonNull(session.ticket()).transfers() == 0);
+    waitForTempFile("no temporary file", false);
+    waitUntil("the server stopped sending", () -> served.open.get() == 0);
+    assertFalse(session.isOver());
+    onFx(() -> {
+      session.play();
+      return null;
+    });
+    waitUntil("playing again", () -> stateNow() == MediaSession.State.PLAYING && timeNow() > saved + 0.5);
+    assertTrue(time() < saved + 10, "resumed at " + time() + ", paused at " + saved);
+    // One playback throughout: let go of and resumed, not ended
+    assertTrue(events.stream().noneMatch(e -> e.phase() == ResourceEvent.Phase.PLAYBACK_ENDED), events.toString());
+    assertEquals(1, events.stream().filter(e -> e.phase() == ResourceEvent.Phase.PLAYBACK_STARTED).count());
+  }
+
+  @Test
+  void stopAnotherDocumentLoadAndDisposeEachLetGoOfEverything(@TempDir Path folder) throws Exception {
+    HttpServer server = server("127.0.0.1");
+    Served served = serveSilence(server, "/talk.wav", "audio/wav");
+    server.start();
+    URI base = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/");
+    Path other = Files.writeString(folder.resolve("other.md"), "# Other");
+    List<ResourceEvent> events = observe();
+    String[] ways = {"stop", "edit", "load", "dispose"};
+    for (String way : ways) {
+      setDocument(base, "# " + way + "\n\n![Talk](talk.wav)\n");
+      MediaSession session = playAndWait(0);
+      waitForTempFile(way + ": a temporary file", true);
+      switch (way) {
+        case "stop" -> onFx(() -> {
+          view.stopMedia();
+          return null;
+        });
+        case "edit" -> setMarkdown("# Edited\n\nNothing to play now.\n");
+        case "load" -> onFx(() -> view.load(other.toUri())).get(WAIT.toSeconds(), TimeUnit.SECONDS);
+        default -> onFx(() -> {
+          view.dispose();
+          return null;
+        });
+      }
+      waitUntil(way + ": over", session::isOver);
+      assertNull(onFx(session::player), way);
+      waitUntil(way + ": the relay stopped", () -> !MediaRelay.isRunning());
+      waitForTempFile(way + ": no temporary file", false);
+      waitUntil(way + ": the server stopped sending", () -> served.open.get() == 0);
+      waitUntil(way + ": the end told", () -> events.stream().anyMatch(
+          e -> e.id() == session.playback && e.phase() == ResourceEvent.Phase.PLAYBACK_ENDED));
+    }
+    List<String> reasons = events.stream().filter(e -> e.phase() == ResourceEvent.Phase.PLAYBACK_ENDED)
+        .map(ResourceEvent::reason).toList();
+    assertEquals(List.of("stopped", "the document no longer has it", "another document is loaded",
+        "the view was disposed"), reasons);
+  }
+
+  @Test
+  void anEditThatKeepsTheItemKeepsItPlaying(@TempDir Path folder) throws Exception {
+    Files.write(folder.resolve("tone.wav"), tone(30));
+    Files.write(folder.resolve("intro.wav"), tone(5));
+    setDocument(folder.toUri(), "# Talk\n\n![Opening](tone.wav)\n");
+    MediaSession session = playAndWait(0);
+    setMarkdown("# Talk, edited\n\n![Intro](intro.wav)\n\nMore words.\n\n![Opening](tone.wav)\n");
+    waitUntil("the edit", () -> Boolean.TRUE.equals(view.script("!!document.getElementById('talk-edited')")));
+    double at = time();
+    waitUntil("still playing", () -> timeNow() > at + 0.5);
+    assertSame(session, session());
+    assertFalse(session.isOver());
+    // Now the second placeholder is the one playing
+    assertEquals("true", js("document.querySelector('[data-media=\"1\"]').getAttribute('aria-pressed')"));
+    assertEquals("false", js("document.querySelector('[data-media=\"0\"]').getAttribute('aria-pressed')"));
+  }
+
+  @Test
+  void thePolicyDecidesWhatPlaysAndARefusalStopsIt(@TempDir Path folder) throws Exception {
+    Files.write(folder.resolve("tone.wav"), tone(30));
+    Files.write(folder.resolve("secret.wav"), tone(5));
+    List<ResourceEvent> events = observe();
+    onFx(() -> {
+      view.setResourcePolicy(request -> String.valueOf(request.resolved()).endsWith("secret.wav")
+          ? ResourcePolicy.Decision.refuse("not that one") : ResourcePolicy.Decision.allow());
+      return null;
+    });
+    setDocument(folder.toUri(), "![Secret](secret.wav) ![Opening](tone.wav)\n");
+    assertEquals(1, ((Number) js("document.querySelectorAll('[data-media]').length")).intValue());
+    assertTrue(String.valueOf(js("document.body.innerHTML")).contains("not that one"));
+    waitUntil("the refusal told", () -> events.stream().anyMatch(e -> e.phase() == ResourceEvent.Phase.REFUSED
+        && e.kind() == ResourceEvent.Kind.MEDIA));
+    MediaSession session = playAndWait(0);
+    assertEquals("Opening", session.item().title());
+    onFx(() -> {
+      view.setResourcePolicy(request -> request.kind() == ResourceEvent.Kind.MEDIA
+          ? ResourcePolicy.Decision.refuse("no more media") : ResourcePolicy.Decision.allow());
+      return null;
+    });
+    assertTrue(session.isOver());
+    assertFalse(onFx(() -> view.mediaPaneForTest().isVisible()));
+    waitUntil("the end told", () -> events.stream().anyMatch(e -> e.phase() == ResourceEvent.Phase.PLAYBACK_ENDED
+        && String.valueOf(e.reason()).contains("no more media")));
+    assertEquals(0, ((Number) js("document.querySelectorAll('[data-media]').length")).intValue());
+  }
+
+  @Test
+  void fullScreenAndBackKeepsThePlayerAsItWas() throws Exception {
+    HttpServer server = server("127.0.0.1");
+    // Video by its name, to the view; what's served is WAV, which plays on any machine
+    serveSilence(server, "/clip.mp4", "audio/wav");
+    server.start();
+    setDocument(URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/"), "![Clip](clip.mp4)\n");
+    click(0);
+    waitUntil("a video player", () -> view.mediaForTest() != null);
+    MediaSession session = session();
+    assertEquals("video", session.item().kind());
+    onFx(() -> {
+      view.mediaPaneForTest().volumeSlider().setValue(0.3);
+      view.mediaPaneForTest().muteButton().setSelected(true);
+      return null;
+    });
+    MediaSession.State before = state();
+    onFx(() -> {
+      view.mediaPaneForTest().enterFullScreen();
+      return null;
+    });
+    assertTrue(onFx(() -> view.mediaPaneForTest().isFullScreen()));
+    assertNotSame(onFx(() -> view.mediaPaneForTest().videoArea()), onFx(() -> session.view().getParent()));
+    frames(10);
+    onFx(() -> {
+      view.mediaPaneForTest().exitFullScreen();
+      return null;
+    });
+    assertFalse(onFx(() -> view.mediaPaneForTest().isFullScreen()));
+    assertSame(onFx(() -> view.mediaPaneForTest().videoArea()), onFx(() -> session.view().getParent()));
+    assertSame(session, session());
+    assertEquals(0.3, onFx(session::volume), 0.001);
+    assertTrue(onFx(session::muted));
+    MediaSession.State after = state();
+    if (before == MediaSession.State.PLAYING) {
+      assertEquals(MediaSession.State.PLAYING, after);
+    }
+  }
+
+  @Test
+  void thePlayerFitsNarrowWindowsAndTheDarkTheme(@TempDir Path folder) throws Exception {
+    Files.write(folder.resolve("tone.wav"), tone(30));
+    setDocument(folder.toUri(), "![A rather long title for a narrow window](tone.wav)\n");
+    playAndWait(0);
+    onFx(() -> {
+      stage.setWidth(260);
+      return null;
+    });
+    waitUntil("narrow", () -> view.mediaPaneForTest().getWidth() < 300);
+    frames(3);
+    MediaPane pane = onFx(() -> view.mediaPaneForTest());
+    assertTrue(onFx(() -> pane.playButton().isVisible() && pane.closeButton().isVisible()));
+    assertFalse(onFx(() -> pane.volumeSlider().isVisible()));
+    assertTrue(onFx(() -> pane.getHeight() < view.getHeight() * 0.76));
+    onFx(() -> {
+      view.setTheme(Theme.DARK);
+      return null;
+    });
+    assertTrue(onFx(() -> pane.getStyleClass().contains("dark")));
+    // The speaker is drawn, in the theme's colour, and crossed out when muted; no font's emoji
+    onFx(() -> {
+      view.resize(600, view.getHeight());
+      view.layout();
+      return null;
+    });
+    assertEquals("", onFx(() -> String.valueOf(pane.muteButton().getText()).replace("null", "")));
+    assertEquals(javafx.scene.paint.Color.web("#a9b7c6"), onFx(() -> {
+      pane.applyCss();
+      return ((javafx.scene.shape.SVGPath) pane.muteButton().getGraphic().lookup(".markdownfx-player-icon")).getFill();
+    }));
+    onFx(() -> {
+      pane.muteButton().fire();
+      return null;
+    });
+    assertTrue(onFx(() -> pane.muteButton().getGraphic().getStyleClass().contains("markdownfx-player-muted")));
+    assertTrue(onFx(() -> view.mediaForTest().muted()));
+    onFx(() -> {
+      pane.muteButton().fire();
+      return null;
+    });
+    assertTrue(onFx(() -> pane.muteButton().getGraphic().getStyleClass().contains("markdownfx-player-sound")));
+    onFx(() -> {
+      pane.setCollapsed(true);
+      return null;
+    });
+    assertTrue(onFx(pane::isCollapsed));
+    assertTrue(onFx(() -> pane.playButton().isVisible()));
+    // Enter presses a player button, as Space does
+    onFx(() -> {
+      pane.playButton().requestFocus();
+      pane.playButton().fireEvent(new javafx.scene.input.KeyEvent(javafx.scene.input.KeyEvent.KEY_PRESSED, "", "",
+          javafx.scene.input.KeyCode.ENTER, false, false, false, false));
+      return null;
+    });
+    waitUntil("paused by Enter", () -> stateNow() == MediaSession.State.PAUSED);
+  }
+
+  @Test
+  void localFilesPlayWithoutATemporaryCopy(@TempDir Path folder) throws Exception {
+    Files.write(folder.resolve("tone.wav"), tone(30));
+    setDocument(folder.toUri(), "![Tone](tone.wav)\n");
+    playAndWait(0);
+    frames(30);
+    if (LINUX) {
+      assertEquals(0, tempFiles(), "a local file was copied to a temporary file");
+    }
+    assertNull(onFx(() -> view.mediaForTest().ticket()), "a local file went through the relay");
   }
 }

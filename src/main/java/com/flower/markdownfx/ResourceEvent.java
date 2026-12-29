@@ -8,18 +8,22 @@ import javax.annotation.Nullable;
  * Something that happened to a resource a {@link MarkdownView} was asked for: see {@link
  * MarkdownView#setResourceObserver}. Every event of one acquisition has the same {@code id}.
  *
- * @param id the same for every event of one acquisition: refused, a cache hit, or a transfer
+ * @param id the same for every event of one acquisition: refused, a cache hit, or a transfer; or of one playback
+ * @param playback the playback a media transfer serves, or that the event is about; 0 if none. A playback's own
+ *     events have {@code id == playback}; each transfer it causes (the first request, and one for each seek) has its
+ *     own {@code id} and this {@code playback}
  * @param kind what it is for
  * @param source where it is
  * @param written the address as the Markdown has it; null for {@link MarkdownView#load}
  * @param resolved the address once resolved against the base; null if it couldn't be
  * @param phase what happened
- * @param reason why, for {@link Phase#REFUSED} and {@link Phase#FAILED}
+ * @param reason why, for {@link Phase#REFUSED}, {@link Phase#FAILED} and {@link Phase#PLAYBACK_ENDED}
  * @param bytes bytes read so far, or in all for {@link Phase#COMPLETED} and {@link Phase#CACHE_HIT}; -1 if not known
  * @param at when
  */
 public record ResourceEvent(
     long id,
+    long playback,
     Kind kind,
     Source source,
     @Nullable String written,
@@ -35,7 +39,7 @@ public record ResourceEvent(
     MARKDOWN,
     /** An image in the document. */
     IMAGE,
-    /** Audio or video in the document, for the player still to come. */
+    /** Audio or video in the document, played outside the page. */
     MEDIA
   }
 
@@ -54,8 +58,8 @@ public record ResourceEvent(
   /**
    * What happened. {@link #REFUSED}, {@link #CACHE_HIT}, and a transfer's {@link #STARTED}, {@link #PROGRESS} and then
    * one of {@link #COMPLETED}, {@link #FAILED} or {@link #CANCELLED}, are about getting it. {@link #PLAYBACK_STARTED}
-   * and {@link #PLAYBACK_ENDED} are about playing media, once there's a player: a transfer can complete long before
-   * playback ends, or playback be stopped before the transfer completes.
+   * and then {@link #PLAYBACK_ENDED} are about playing media: a transfer can complete long before playback ends, or
+   * playback be stopped before a transfer completes.
    */
   public enum Phase {
     /** Not allowed, by MarkdownFx's rules or the application's {@link ResourcePolicy}: nothing was read. */
@@ -72,9 +76,17 @@ public record ResourceEvent(
     FAILED,
     /** The transfer was stopped: superseded, refreshed or disposed. */
     CANCELLED,
-    /** Media began playing. Not yet: for the player still to come. */
+    /** Media began playing. Not the end of anything: {@link #PLAYBACK_ENDED} follows. */
     PLAYBACK_STARTED,
-    /** Media played to its end, or was stopped. Not yet: for the player still to come. */
-    PLAYBACK_ENDED
+    /**
+     * A playback ended: played to the end, stopped, failed, refused, or its document or view went. The reason says
+     * which. Pausing, and letting go of the player after a long pause, don't end it.
+     */
+    PLAYBACK_ENDED;
+
+    /** Whether nothing more of an acquisition or playback follows this. */
+    public boolean isFinal() {
+      return this != STARTED && this != PROGRESS && this != PLAYBACK_STARTED;
+    }
   }
 }

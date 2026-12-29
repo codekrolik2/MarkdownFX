@@ -209,7 +209,8 @@ public final class MarkdownRenderer {
         context.diagrams,
         List.copyOf(context.pending),
         List.copyOf(context.localhost),
-        List.copyOf(context.seen));
+        List.copyOf(context.seen),
+        List.copyOf(context.media));
   }
 
   /**
@@ -222,7 +223,17 @@ public final class MarkdownRenderer {
       boolean hasMermaid,
       List<URI> pending,
       List<URI> localhost,
-      List<Seen> seen) {}
+      List<Seen> seen,
+      List<MediaItem> media) {}
+
+  /**
+   * Audio or video the document has, that may be played: its placeholder in the page says only its place in {@link
+   * Rendered#media()}, never its address.
+   *
+   * @param kind {@code "audio"} or {@code "video"}
+   * @param title what the player shows: the description, or the file's name
+   */
+  record MediaItem(String kind, String written, URI resolved, ResourceEvent.Source source, String title) {}
 
   /**
    * A whole page, as {@link #toPage} gives it, once every localhost image in it has been downloaded or refused, so
@@ -256,6 +267,7 @@ public final class MarkdownRenderer {
     final ImageLookup lookup;
     final Gate gate;
     final List<Seen> seen = new java.util.ArrayList<>();
+    final List<MediaItem> media = new java.util.ArrayList<>();
     final Map<String, String> images = new HashMap<>();
     final java.util.LinkedHashSet<URI> pending = new java.util.LinkedHashSet<>();
     final java.util.LinkedHashSet<URI> localhost = new java.util.LinkedHashSet<>();
@@ -295,7 +307,13 @@ public final class MarkdownRenderer {
       if (target == null) {
         String why = "only local files and localhost are shown";
         refused(written, why);
-        blocked(writer, alt, written, why);
+        URI parsedWritten = LocalAddresses.parse(written.strip());
+        String kindOf = extension(parsedWritten == null ? null : parsedWritten.getPath());
+        if (VIDEO.contains(kindOf) || AUDIO.contains(kindOf)) {
+          notPlayed(writer, alt.isEmpty() ? (VIDEO.contains(kindOf) ? "video" : "audio") : alt, why);
+        } else {
+          blocked(writer, alt, written, why);
+        }
         return;
       }
       String kind;
@@ -322,13 +340,40 @@ public final class MarkdownRenderer {
       }
       switch (kind) {
         case "video", "audio" -> {
-          // Never played by WebView, which may load no media at all: by a player outside the page, still to come
+          // Never played by WebView, which may load no media at all: by the view's player, outside the page. The page
+          // has only the item's place in the list, never its address
+          String name = alt.isEmpty() ? kind : alt;
+          if (target.kind() == LocalAddresses.Kind.DATA) {
+            notPlayed(writer, name, kind + " in a data: address isn't played");
+            return;
+          }
+          ResourceEvent.Source source = sourceOf(target.kind());
+          String refusal =
+              context.gate.refuse(new ResourceRequest(ResourceEvent.Kind.MEDIA, source, written, target.uri()));
+          if (refusal != null) {
+            context.seen.add(new Seen(ResourceEvent.Kind.MEDIA, source, written, target.uri(),
+                ResourceEvent.Phase.REFUSED, refusal, -1));
+            notPlayed(writer, name, refusal);
+            return;
+          }
           attributes.put("class", "markdownfx-media");
-          attributes.put("data-media", kind);
-          attributes.put("title", kind.equals("video") ? "Video" : "Audio");
+          if (context.inline) {
+            // Standing alone, with no player
+            writer.tag("span", html.extendAttributes(image, "span", attributes));
+            writer.text(name + " (" + kind + ")");
+            writer.tag("/span");
+            return;
+          }
+          String path = target.uri().getPath();
+          String file = path == null ? "" : path.substring(path.lastIndexOf('/') + 1);
+          attributes.put("role", "button");
+          attributes.put("tabindex", "0");
+          attributes.put("data-media", String.valueOf(context.media.size()));
+          attributes.put("title", "Play " + kind);
+          context.media.add(new MediaItem(kind, written, target.uri(), source,
+              alt.isEmpty() ? (file.isEmpty() ? kind : file) : alt));
           writer.tag("span", html.extendAttributes(image, "span", attributes));
-          writer.text(alt.isEmpty() ? kind : alt);
-          writer.text(" (" + kind + " isn't played here yet)");
+          writer.text("▶ " + name);
           writer.tag("/span");
         }
         case "unplayable" -> {
@@ -434,6 +479,16 @@ public final class MarkdownRenderer {
         case LOCALHOST -> ResourceEvent.Source.LOCALHOST;
         case DATA -> ResourceEvent.Source.DATA;
       };
+    }
+
+    /** Audio or video not played, saying why, without its address: the page is given no media address at all. */
+    private void notPlayed(HtmlWriter writer, String name, String why) {
+      Map<String, String> attributes = new LinkedHashMap<>();
+      attributes.put("class", "markdownfx-blocked");
+      attributes.put("title", "Not played: " + why);
+      writer.tag("span", attributes);
+      writer.text(name + " (not played)");
+      writer.tag("/span");
     }
 
     private void blocked(HtmlWriter writer, String alt, String written, String why) {

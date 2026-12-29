@@ -1,0 +1,62 @@
+/* The player under the preview, outside the page: light, and dark with the view's dark theme. */
+.markdownfx-player {
+    -markdownfx-background: #f6f8fa;
+    -markdownfx-text: #24292e;
+    -markdownfx-line: #d0d7de;
+    -fx-background-color: -markdownfx-background;
+    -fx-border-color: -markdownfx-line transparent transparent transparent;
+    -fx-border-width: 1 0 0 0;
+}
+.markdownfx-player.dark {
+    -markdownfx-background: #2b2b2b;
+    -markdownfx-text: #a9b7c6;
+    -markdownfx-line: #3c3f41;
+}
+.markdownfx-player .markdownfx-player-handle {
+    -fx-background-color: -markdownfx-line;
+}
+.markdownfx-player .markdownfx-player-video {
+    -fx-background-color: black;
+}
+.markdownfx-player .markdownfx-player-controls {
+    -fx-padding: 4 6 4 6;
+}
+.markdownfx-player .label {
+    -fx-text-fill: -markdownfx-text;
+}
+.markdownfx-player .button,
+.markdownfx-player .toggle-button {
+    -fx-background-color: transparent;
+    -fx-text-fill: -markdownfx-text;
+    -fx-padding: 2 6 2 6;
+    -fx-background-radius: 3;
+}
+.markdownfx-player .markdownfx-player-icon {
+    -fx-fill: -markdownfx-text;
+}
+.markdownfx-player .markdownfx-player-icon-line {
+    -fx-fill: transparent;
+    -fx-stroke: -markdownfx-text;
+    -fx-stroke-width: 1.4;
+    -fx-stroke-line-cap: round;
+}
+.markdownfx-player .button:hover,
+.markdownfx-player .toggle-button:hover,
+.markdownfx-player .toggle-button:selected {
+    -fx-background-color: -markdownfx-line;
+}
+.markdownfx-player .button:focused,
+.markdownfx-player .toggle-button:focused {
+    -fx-border-color: #0969da;
+    -fx-border-radius: 3;
+}
+.markdownfx-player.dark .button:focused,
+.markdownfx-player.dark .toggle-button:focused {
+    -fx-border-color: #589df6;
+}
+.markdownfx-player .markdownfx-player-message {
+    -fx-text-fill: #cf222e;
+}
+.markdownfx-player.dark .markdownfx-player-message {
+    -fx-text-fill: #ff7b72;
+}

@@ -125,6 +125,41 @@ window.__markdownfx = (function () {
     restoreLater();
   };
 
+  // Audio and video are played by the view, outside the page: a placeholder says only its place in the view's list,
+  // and asks for it by that, as text, like links. The page itself has no media address and loads no media.
+  var mediaButton = function (target) {
+    while (target && target.getAttribute) {
+      if (target.getAttribute('role') === 'button' && /^[0-9]+$/.test(target.getAttribute('data-media') || '')) {
+        return target;
+      }
+      target = target.parentNode;
+    }
+    return null;
+  };
+  var askToPlay = function (e) {
+    var button = mediaButton(e.target);
+    if (button) {
+      e.preventDefault();
+      e.stopPropagation();
+      window.alert('markdownfx:play:' + button.getAttribute('data-media'));
+    }
+  };
+  document.addEventListener('click', askToPlay);
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' || e.key === ' ' || e.keyCode === 13 || e.keyCode === 32) {
+      askToPlay(e);
+    }
+  });
+  // Which placeholder is playing, if any
+  var playing = function (index) {
+    var buttons = document.querySelectorAll('.markdownfx-media[data-media]');
+    for (var i = 0; i < buttons.length; i++) {
+      var on = buttons[i].getAttribute('data-media') === String(index);
+      buttons[i].className = on ? 'markdownfx-media markdownfx-playing' : 'markdownfx-media';
+      buttons[i].setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+  };
+
   // Localhost images Java has read since the body was put in: only data: images, only where the body has a place
   var addImages = function (more) {
     var locals = document.querySelectorAll('img[data-local]');
@@ -353,6 +388,7 @@ window.__markdownfx = (function () {
     mermaidLoaded: mermaidLoaded,
     setTheme: setTheme,
     stopKeeping: stopKeeping,
+    playing: playing,
     // For MarkdownViewIT
     imageKeys: function () { return Object.keys(images).sort().join('\n'); }
   };

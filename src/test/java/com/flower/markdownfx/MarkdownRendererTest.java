@@ -257,20 +257,45 @@ class MarkdownRendererTest {
   }
 
   @Test
-  void mediaBecomePlayers(@TempDir Path folder) {
-    // Never a player in the page, which may load no media: local, localhost or data:
-    String html = renderer.toHtml("![clip](clip.mp4) ![song](audio/song.mp3) ![web](web.webm)\n", folder.toUri());
-    String at = folder.toUri().getRawPath();
-    assertTrue(html.contains("data-media=\"video\" title=\"Video\">clip (video isn't played here yet)</span>"), html);
-    assertTrue(html.contains("data-media=\"audio\" title=\"Audio\">song (audio isn't played here yet)</span>"), html);
-    assertTrue(html.contains("<a href=\"file://" + at + "web.webm\">web (can't be played here)</a>"), html);
-    String localhost = renderer.toHtml("![clip](videos/demo.mp4) ![tone](data:audio/wav;base64,AAAA)\n",
-        URI.create("http://localhost:8080/docs/readme.md"));
-    for (String page : List.of(html, localhost, renderer.render("![clip](clip.mp4)", folder.toUri(), false).html())) {
+  void mediaBecomeButtonsThatNameNoAddress(@TempDir Path folder) {
+    // Never a player in the page, which may load no media, and never a media address: only a place in a list
+    String markdown = "![clip](clip.mp4) ![song](audio/song.mp3) ![](talk.wav) ![web](web.webm)"
+        + " ![tone](data:audio/wav;base64,AAAA) ![far](https://example.com/far.mp4)\n";
+    MarkdownRenderer.Rendered live = renderer.render(markdown, folder.toUri(), false);
+    String html = live.html();
+    assertTrue(html.contains("role=\"button\" tabindex=\"0\" data-media=\"0\" title=\"Play video\">▶ clip</span>"), html);
+    assertTrue(html.contains("data-media=\"1\" title=\"Play audio\">▶ song</span>"), html);
+    assertTrue(html.contains("data-media=\"2\" title=\"Play audio\">▶ audio</span>"), html);
+    assertEquals(List.of(
+        new MarkdownRenderer.MediaItem("video", "clip.mp4", folder.toUri().resolve("clip.mp4"), ResourceEvent.Source.FILE, "clip"),
+        new MarkdownRenderer.MediaItem("audio", "audio/song.mp3", folder.toUri().resolve("audio/song.mp3"),
+            ResourceEvent.Source.FILE, "song"),
+        new MarkdownRenderer.MediaItem("audio", "talk.wav", folder.toUri().resolve("talk.wav"), ResourceEvent.Source.FILE,
+            "talk.wav")),
+        live.media());
+    // Unplayable formats stay links, as before
+    assertTrue(html.contains("<a href=\"file://" + folder.toUri().getRawPath() + "web.webm\">web (can't be played here)</a>"), html);
+    assertTrue(html.contains("tone (not played)") && html.contains("far (not played)"), html);
+    for (String address : List.of("clip.mp4", "song.mp3", "talk.wav", "far.mp4", "base64,AAAA")) {
+      assertFalse(html.contains(address), address + " in " + html);
+    }
+    MarkdownRenderer.Rendered localhost = renderer.render("![clip](videos/demo.mp4)\n",
+        URI.create("http://localhost:8080/docs/readme.md"), false);
+    assertEquals(URI.create("http://localhost:8080/docs/videos/demo.mp4"), localhost.media().get(0).resolved());
+    assertEquals(ResourceEvent.Source.LOCALHOST, localhost.media().get(0).source());
+    assertFalse(localhost.html().contains("localhost") || localhost.html().contains("demo.mp4"), localhost.html());
+    // Standing alone, with no player: no buttons
+    String inline = renderer.toHtml("![clip](clip.mp4)\n", folder.toUri());
+    assertTrue(inline.contains("clip (video)") && !inline.contains("role=\"button\"") && !inline.contains("clip.mp4"), inline);
+    for (String page : List.of(html, inline, localhost.html())) {
       assertFalse(page.contains("<video") || page.contains("<audio") || page.contains("src="), page);
     }
-    assertTrue(localhost.contains("clip (video isn't played here yet)") && localhost.contains("tone (audio"), localhost);
-    assertFalse(renderer.toHtml("![clip](https://example.com/clip.mp4)\n").contains("data-media"));
+    // Refused by the application: not played, saying why, still without the address
+    MarkdownRenderer.Rendered refused = renderer.render("![clip](clip.mp4)\n", folder.toUri(), false, uri -> null,
+        request -> request.kind() == ResourceEvent.Kind.MEDIA ? "no media here" : null);
+    assertTrue(refused.media().isEmpty());
+    assertTrue(refused.html().contains("title=\"Not played: no media here\">clip (not played)"), refused.html());
+    assertFalse(refused.html().contains("clip.mp4"), refused.html());
   }
 
   @Test

@@ -19,7 +19,7 @@ repositories {
 
 javafx {
     version = '21.0.2'
-    modules = ['javafx.controls', 'javafx.web']
+    modules = ['javafx.controls', 'javafx.web', 'javafx.media']
     // Users of the library get JavaFX with it
     configuration = 'api'
 }
@@ -48,14 +48,17 @@ dependencies {
 test {
     useJUnitPlatform()
     // MarkdownViewIT must run when required: then it fails rather than skips, and the build checks nothing was skipped.
-    // Required as -Dmarkdownfx.requireFx=true|false says, and otherwise when there's a display.
+    // Required as -Dmarkdownfx.requireFx=true|false says, and otherwise when there's a display. MediaLinuxIT is held to
+    // the same on Linux, and disabled elsewhere.
     def explicit = System.getProperty('markdownfx.requireFx')
     def display = System.getenv('DISPLAY') || System.getenv('WAYLAND_DISPLAY') || !System.getProperty('os.name').toLowerCase().contains('linux')
     def requireFx = explicit != null ? explicit.trim().equalsIgnoreCase('true') : display
     systemProperty 'markdownfx.requireFx', requireFx ? 'true' : 'false'
+    def linux = System.getProperty('os.name').toLowerCase().contains('linux')
+    def strict = ['com.flower.markdownfx.MarkdownViewIT'] + (linux ? ['com.flower.markdownfx.MediaLinuxIT'] : [])
     afterSuite { suite, result ->
-        if (requireFx && suite.className == 'com.flower.markdownfx.MarkdownViewIT' && result.skippedTestCount > 0) {
-            throw new GradleException("MarkdownViewIT skipped ${result.skippedTestCount} tests, though it's required")
+        if (requireFx && strict.contains(suite.className) && result.skippedTestCount > 0) {
+            throw new GradleException("${suite.className.tokenize('.').last()} skipped ${result.skippedTestCount} tests, though it's required")
         }
     }
 }
